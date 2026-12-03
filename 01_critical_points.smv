@@ -1,0 +1,478 @@
+--------------------------------------------------------------------------------
+-- 01_critical_points.smv
+-- Modello dei punti critici della piattaforma IoT per la building automation
+--
+-- Tesi di laurea triennale in Informatica - Scienza e Tecnologia
+-- Universita' degli Studi di Urbino Carlo Bo
+-- Autore: Daniele Tontini           Relatore: Prof. Alessandro Aldini
+-- Strumento: NuSMV 2.6.0
+--
+-- Oggetto:
+--   per ogni componente della piattaforma, il modello verifica quali funzioni si
+--   perdono quando quel componente si guasta. Le funzioni considerate sono otto:
+--   comando, conferma della configurazione, stato del dispositivo, valore degli item,
+--   aggiornamento in tempo reale, moduli installati, provisioning e licenze.
+--   I componenti non hanno comportamento interno: questa versione astratta serve
+--   a individuare i punti critici
+---------------------------------------------------------------------------------
+-- Componenti:
+--   device                 = dispositivo (Logic Machine): hardware e rete
+--   state_telemetry_agent  = agent del device che pubblica stato e telemetria (StateTelemetryAgent)
+--   knx_listener           = agent del device che inoltra gli eventi del bus KNX
+--   command_agent          = agent del device che esegue i comandi (CommandAgent)
+--   knx_ip_interface       = interfaccia KNX/IP fra il device e il bus
+--   broker                 = broker MQTT
+--   core                   = Core con il suo database
+--   redis                  = Redis
+--   state_agent            = agent del Core che scrive lo stato del dispositivo in Redis
+--   command_response_agent = agent del Core che riceve l'esito dei comandi (CommandResponseAgent)
+--   event_agent            = agent del Core che riceve gli eventi KNX
+--   telemetry_agent        = agent del Core che riceve la telemetria
+--   reverb                 = server WebSocket per il tempo reale
+--   provisioner            = consegna le credenziali ai device
+--   license_manager        = License Manager
+--   panel                  = pannello web nel browser
+--
+-- Ingressi ambientali:
+--   lo stato di ogni componente (ok, failed, compromised) e' libero:
+--   i guasti possono comparire e sparire in qualunque momento, nei limiti di H2
+--
+-- Ipotesi:
+--   H1  modello di guasto: failed = guasto silenzioso (il componente non risponde);
+--       compromised = guasto bizantino, che per ora si comporta come ok
+--   H2  al massimo un componente alla volta non e' ok (INVAR): ogni risultato indica
+--       l'effetto del guasto di un singolo componente
+--   H3  una funzione e' disponibile se nessuno dei componenti sul suo percorso e' guasto
+--   H4  i componenti non hanno comportamento interno: funzionano oppure no
+--       (il ciclo di riconnessione degli agent del device e' in 02_agent_cycles.smv)
+--   H5  il database e' incluso nel Core
+--   H6  la copia locale delle licenze e' sempre valida (resa variabile in 03_platform.smv)
+--   H7  non sono modellati i messaggi: una funzione e' disponibile o non lo e',
+--       senza distinguere il singolo comando, esito o evento
+--
+-- Le proprieta' sono numerate per funzione (F1 = comando, ..., F8 = licenze):
+--   [Fn-k] se il componente k si guasta, la funzione n non e' disponibile
+-- Tutte sono safety (AG): vero = il componente e' un punto critico per quella funzione;
+-- falso = non lo e': il controesempio mostra il componente guasto con la funzione disponibile
+-- Per ogni coppia componente-funzione c'e' una sola proprieta': la forma duale
+-- EF (componente guasto & funzione) e' la sua negazione e non aggiunge informazione
+-- Sono verificate solo le combinazioni significative: i componenti sul percorso della funzione
+-- e alcuni componenti fuori percorso, per mostrare situazioni ingannevoli
+--
+-- Matrice dei punti critici:
+--   X = critico (verificato)
+--   . = non critico (verificato)
+--   - = fuori dal percorso della funzione: non critico per costruzione (H2, H3)
+--                          F1 F2 F3 F4 F5 F6 F7 F8
+--   device                 X  X  X  X  X  X  X  -
+--   state_telemetry_agent  .  -  X  -  -  X  -  -
+--   knx_listener           .  -  -  X  X  -  -  -
+--   command_agent          X  X  .  -  -  -  -  -
+--   knx_ip_interface       X  -  .  X  X  -  -  -
+--   broker                 X  X  X  X  X  X  X  -
+--   core                   X  X  X  X  .  X  X  X
+--   redis                  .  X  X  X  X  X  -  -
+--   state_agent            -  -  X  -  -  -  -  -
+--   command_response_agent -  X  -  -  -  -  -  -
+--   event_agent            -  -  -  X  X  -  -  -
+--   telemetry_agent        -  -  -  -  -  X  -  -
+--   reverb                 -  -  -  .  X  -  -  -
+--   provisioner            .  -  .  -  -  -  X  -
+--   license_manager        .  -  -  -  -  -  -  .
+--   panel                  X  -  X  X  X  -  -  -     
+
+
+--======= MODELLO DEL COMPONENTE =======--
+-- stampo comune a tutti i componenti di questa versione astratta (H4)
+MODULE component
+
+VAR
+-- stato del componente (H1)
+--   ok          = risponde correttamente
+--   failed      = non risponde (guasto silenzioso)
+--   compromised = risponde in modo scorretto (guasto bizantino)
+state : {ok, failed, compromised};
+
+ASSIGN
+init(state) := ok;                          -- all'avvio tutto funziona
+
+next(state) := {ok, failed, compromised};   -- i guasti compaiono e spariscono liberamente
+
+
+--======= MAIN =======--
+MODULE main
+
+VAR
+device                 : component;   -- dispositivo (Logic Machine)
+state_telemetry_agent  : component;   -- agent del device che pubblica stato e telemetria
+knx_listener           : component;   -- agent del device che inoltra gli eventi del bus KNX
+command_agent          : component;   -- agent del device che esegue i comandi
+knx_ip_interface       : component;   -- interfaccia KNX/IP
+broker                 : component;   -- broker MQTT
+core                   : component;   -- Core con il suo database
+redis                  : component;   -- Redis
+state_agent            : component;   -- agent del Core che scrive lo stato del dispositivo in Redis
+command_response_agent : component;   -- agent del Core che riceve l'esito dei comandi
+event_agent            : component;   -- agent del Core che riceve gli eventi KNX
+telemetry_agent        : component;   -- agent del Core che riceve la telemetria
+reverb                 : component;   -- server WebSocket per il tempo reale
+provisioner            : component;   -- consegna le credenziali ai device
+license_manager        : component;   -- License Manager
+panel                  : component;   -- pannello web nel browser
+
+-- H2: al massimo un componente non e' ok; cosi' ogni risultato indica
+-- l'effetto del guasto di un singolo componente (punto critico)
+INVAR
+  toint(device.state != ok) + toint(panel.state != ok) + toint(state_telemetry_agent.state != ok)
+  + toint(knx_listener.state != ok) + toint(command_agent.state != ok) + toint(knx_ip_interface.state != ok)
+  + toint(broker.state != ok) + toint(core.state != ok) + toint(redis.state != ok)
+  + toint(state_agent.state != ok) + toint(command_response_agent.state != ok) + toint(event_agent.state != ok)
+  + toint(telemetry_agent.state != ok) + toint(reverb.state != ok) + toint(provisioner.state != ok)
+  + toint(license_manager.state != ok) <= 1;
+
+-- FUNZIONI DEL SISTEMA (H3)
+-- ogni funzione e' vera quando nessuno dei componenti sul suo percorso e' guasto
+
+-- F1 comando: vero quando un comando inviato dal pannello arriva al bus KNX
+--    percorso: panel -> core -> broker -> device (command_agent) -> knx_ip_interface -> bus KNX
+DEFINE command_path_ok := panel.state != failed & core.state != failed & broker.state != failed
+                        & device.state != failed & knx_ip_interface.state != failed
+                        & command_agent.state != failed;
+
+-- F2 conferma della configurazione: vero quando il Core riceve l'esito dell'invio
+--    dei file JSON ai device (utenti, zone, template)
+--    percorso: core (invio) -> broker -> device (command_agent) -> broker -> command_response_agent
+--              -> redis -> core (RedisCommandResponses)
+DEFINE config_response_ok := core.state != failed & device.state != failed & broker.state != failed
+                           & command_response_agent.state != failed & redis.state != failed
+                           & command_agent.state != failed;
+
+-- F3 stato del dispositivo: vero quando il pannello mostra lo stato online/offline del device
+--    percorso: device (state_telemetry_agent) -> broker -> state_agent -> redis -> core -> panel
+DEFINE device_status_visible := device.state != failed & broker.state != failed & state_agent.state != failed
+                              & redis.state != failed & core.state != failed & panel.state != failed
+                              & state_telemetry_agent.state != failed;
+
+-- F4 valore degli item: vero quando il pannello, all'apertura, mostra l'ultimo valore degli item
+--    percorso: bus KNX -> knx_ip_interface -> device (knx_listener) -> broker -> event_agent
+--              -> redis -> core -> panel
+DEFINE item_value_ok := knx_ip_interface.state != failed & device.state != failed & broker.state != failed
+                      & event_agent.state != failed & redis.state != failed & core.state != failed
+                      & panel.state != failed & knx_listener.state != failed;
+
+-- F5 tempo reale: vero quando il pannello aperto si aggiorna a ogni evento del bus
+--    percorso: bus KNX -> knx_ip_interface -> device (knx_listener) -> broker -> event_agent
+--              -> redis -> reverb -> panel
+--    l'EventAgent scrive l'evento in Redis prima di accodarlo per Reverb: con Redis giu'
+--    l'evento non arriva nemmeno a Reverb, quindi il tempo reale dipende anche da Redis
+DEFINE realtime_ok := knx_ip_interface.state != failed & device.state != failed & broker.state != failed
+                    & event_agent.state != failed & redis.state != failed & reverb.state != failed
+                    & panel.state != failed & knx_listener.state != failed;
+
+-- F6 moduli installati: vero quando il Core conosce i moduli installati sul device (telemetria)
+--    percorso: device (state_telemetry_agent) -> broker -> telemetry_agent -> redis -> core
+DEFINE modules_ok := device.state != failed & broker.state != failed & telemetry_agent.state != failed
+                   & redis.state != failed & core.state != failed & state_telemetry_agent.state != failed;
+
+-- F7 provisioning: vero quando un device puo' ottenere le credenziali MQTT
+--    percorso: device -> provisioner -> core (database) e provisioner -> broker (dynsec)
+DEFINE provisioning_ok := device.state != failed & provisioner.state != failed & core.state != failed
+                        & broker.state != failed;
+
+-- F8 licenze: vero quando il Core puo' verificare le licenze dei moduli
+--    percorso: core -> license_manager, oppure copia locale delle licenze nel database
+DEFINE license_check_ok := core.state != failed
+                         & (license_manager.state != failed | license_cache_valid);
+
+-- vero quando la copia locale delle licenze non e' scaduta: qui sempre (H6)
+DEFINE license_cache_valid := TRUE;
+
+
+--======= CONTROLLO DEL MODELLO =======--
+-- proposte, non ancora attive (sono proprieta' nuove): ogni componente puo' guastarsi
+-- e ogni funzione puo' essere disponibile, altrimenti le proprieta' sarebbero vere in modo banale
+--   CTLSPEC EF broker.state = failed        (una per componente)
+--   CTLSPEC EF command_path_ok              (una per funzione)
+
+
+--======= F1 COMANDO =======--
+-- percorso: panel -> core -> broker -> device (command_agent) -> knx_ip_interface -> bus KNX
+
+-- [F1-1] device: se il device si guasta, i comandi non sono disponibili
+--          (atteso vero: punto critico)
+CTLSPEC AG (device.state = failed -> !command_path_ok)
+
+-- [F1-2] StateTelemetryAgent: se si guasta, i comandi non sono disponibili
+--          (atteso falso: non e' un punto critico; il device risulta offline, ma i comandi arrivano)
+CTLSPEC AG (state_telemetry_agent.state = failed -> !command_path_ok)
+
+-- [F1-3] KNX listener: se si guasta, i comandi non sono disponibili
+--          (atteso falso: non e' un punto critico; la luce cambia, ma il pannello non lo vede)
+CTLSPEC AG (knx_listener.state = failed -> !command_path_ok)
+
+-- [F1-4] CommandAgent: se si guasta, i comandi non sono disponibili
+--          (atteso vero: punto critico)
+CTLSPEC AG (command_agent.state = failed -> !command_path_ok)
+
+-- [F1-5] interfaccia KNX/IP: se si guasta, i comandi non sono disponibili
+--          (atteso vero: punto critico)
+CTLSPEC AG (knx_ip_interface.state = failed -> !command_path_ok)
+
+-- [F1-6] broker: se il broker si guasta, i comandi non sono disponibili
+--          (atteso vero: punto critico)
+CTLSPEC AG (broker.state = failed -> !command_path_ok)
+
+-- [F1-7] Core: se il Core si guasta, i comandi non sono disponibili
+--          (atteso vero: punto critico)
+CTLSPEC AG (core.state = failed -> !command_path_ok)
+
+-- [F1-8] Redis: se Redis si guasta, i comandi non sono disponibili
+--          (atteso falso: non e' un punto critico; da verificare con prova: cache di Laravel,
+--           controllo della licenza)
+CTLSPEC AG (redis.state = failed -> !command_path_ok)
+
+-- [F1-9] Provisioner: se il Provisioner si guasta, i comandi non sono disponibili
+--          (atteso falso: non e' un punto critico; i device gia' connessi non hanno bisogno
+--           del Provisioner)
+CTLSPEC AG (provisioner.state = failed -> !command_path_ok)
+
+-- [F1-10] License Manager: se il License Manager si guasta, i comandi non sono disponibili
+--           (atteso falso: non e' un punto critico; il controllo della licenza usa la copia locale)
+CTLSPEC AG (license_manager.state = failed -> !command_path_ok)
+
+-- [F1-11] pannello: se il pannello si guasta, i comandi non sono disponibili
+--           (atteso vero: punto critico)
+CTLSPEC AG (panel.state = failed -> !command_path_ok)
+
+
+--======= F2 CONFERMA DELLA CONFIGURAZIONE =======--
+-- percorso: core (invio) -> broker -> device (command_agent) -> broker -> command_response_agent
+--           -> redis -> core (RedisCommandResponses)
+
+-- [F2-1] device: se il device si guasta, la conferma della configurazione non e' disponibile
+--          (atteso vero: punto critico)
+CTLSPEC AG (device.state = failed -> !config_response_ok)
+
+-- [F2-2] CommandAgent: se si guasta, la conferma della configurazione non e' disponibile
+--          (atteso vero: punto critico)
+CTLSPEC AG (command_agent.state = failed -> !config_response_ok)
+
+-- [F2-3] broker: se il broker si guasta, la conferma della configurazione non e' disponibile
+--          (atteso vero: punto critico)
+CTLSPEC AG (broker.state = failed -> !config_response_ok)
+
+-- [F2-4] Core: se il Core si guasta, la conferma della configurazione non e' disponibile
+--          (atteso vero: punto critico)
+CTLSPEC AG (core.state = failed -> !config_response_ok)
+
+-- [F2-5] Redis: se Redis si guasta, la conferma della configurazione non e' disponibile
+--          (atteso vero: punto critico)
+CTLSPEC AG (redis.state = failed -> !config_response_ok)
+
+-- [F2-6] CommandResponseAgent: se si guasta, la conferma della configurazione non e' disponibile
+--          (atteso vero: punto critico)
+CTLSPEC AG (command_response_agent.state = failed -> !config_response_ok)
+
+
+--======= F3 STATO DEL DISPOSITIVO =======--
+-- percorso: device (state_telemetry_agent) -> broker -> state_agent -> redis -> core -> panel
+
+-- [F3-1] device: se il device si guasta, lo stato del dispositivo non e' disponibile
+--          (atteso vero: punto critico)
+CTLSPEC AG (device.state = failed -> !device_status_visible)
+
+-- [F3-2] StateTelemetryAgent: se si guasta, lo stato del dispositivo non e' disponibile
+--          (atteso vero: punto critico)
+CTLSPEC AG (state_telemetry_agent.state = failed -> !device_status_visible)
+
+-- [F3-3] CommandAgent: se si guasta, lo stato del dispositivo non e' disponibile
+--          (atteso falso: non e' un punto critico; il device risulta online, ma i comandi
+--           non arrivano)
+CTLSPEC AG (command_agent.state = failed -> !device_status_visible)
+
+-- [F3-4] interfaccia KNX/IP: se si guasta, lo stato del dispositivo non e' disponibile
+--          (atteso falso: non e' un punto critico; il device risulta online anche se
+--           l'interfaccia KNX/IP e' giu')
+CTLSPEC AG (knx_ip_interface.state = failed -> !device_status_visible)
+
+-- [F3-5] broker: se il broker si guasta, lo stato del dispositivo non e' disponibile
+--          (atteso vero: punto critico)
+CTLSPEC AG (broker.state = failed -> !device_status_visible)
+
+-- [F3-6] Core: se il Core si guasta, lo stato del dispositivo non e' disponibile
+--          (atteso vero: punto critico)
+CTLSPEC AG (core.state = failed -> !device_status_visible)
+
+-- [F3-7] Redis: se Redis si guasta, lo stato del dispositivo non e' disponibile
+--          (atteso vero: punto critico)
+CTLSPEC AG (redis.state = failed -> !device_status_visible)
+
+-- [F3-8] StateAgent: se si guasta, lo stato del dispositivo non e' disponibile
+--          (atteso vero: punto critico)
+CTLSPEC AG (state_agent.state = failed -> !device_status_visible)
+
+-- [F3-9] Provisioner: se il Provisioner si guasta, lo stato del dispositivo non e' disponibile
+--          (atteso falso: non e' un punto critico; lo stato arriva dal device gia' connesso)
+CTLSPEC AG (provisioner.state = failed -> !device_status_visible)
+
+-- [F3-10] pannello: se il pannello si guasta, lo stato del dispositivo non e' disponibile
+--           (atteso vero: punto critico)
+CTLSPEC AG (panel.state = failed -> !device_status_visible)
+
+
+--======= F4 VALORE DEGLI ITEM =======--
+-- percorso: bus KNX -> knx_ip_interface -> device (knx_listener) -> broker -> event_agent
+--           -> redis -> core -> panel
+
+-- [F4-1] device: se il device si guasta, il valore degli item non e' disponibile
+--          (atteso vero: punto critico)
+CTLSPEC AG (device.state = failed -> !item_value_ok)
+
+-- [F4-2] KNX listener: se si guasta, il valore degli item non e' disponibile
+--          (atteso vero: punto critico)
+CTLSPEC AG (knx_listener.state = failed -> !item_value_ok)
+
+-- [F4-3] interfaccia KNX/IP: se si guasta, il valore degli item non e' disponibile
+--          (atteso vero: punto critico)
+CTLSPEC AG (knx_ip_interface.state = failed -> !item_value_ok)
+
+-- [F4-4] broker: se il broker si guasta, il valore degli item non e' disponibile
+--          (atteso vero: punto critico)
+CTLSPEC AG (broker.state = failed -> !item_value_ok)
+
+-- [F4-5] Core: se il Core si guasta, il valore degli item non e' disponibile
+--          (atteso vero: punto critico)
+CTLSPEC AG (core.state = failed -> !item_value_ok)
+
+-- [F4-6] Redis: se Redis si guasta, il valore degli item non e' disponibile
+--          (atteso vero: punto critico)
+CTLSPEC AG (redis.state = failed -> !item_value_ok)
+
+-- [F4-7] EventAgent: se si guasta, il valore degli item non e' disponibile
+--          (atteso vero: punto critico)
+CTLSPEC AG (event_agent.state = failed -> !item_value_ok)
+
+-- [F4-8] Reverb: se Reverb si guasta, il valore degli item non e' disponibile
+--          (atteso falso: non e' un punto critico; il valore all'apertura arriva da Redis,
+--           non da Reverb)
+CTLSPEC AG (reverb.state = failed -> !item_value_ok)
+
+-- [F4-9] pannello: se il pannello si guasta, il valore degli item non e' disponibile
+--          (atteso vero: punto critico)
+CTLSPEC AG (panel.state = failed -> !item_value_ok)
+
+
+--======= F5 TEMPO REALE =======--
+-- percorso: bus KNX -> knx_ip_interface -> device (knx_listener) -> broker -> event_agent
+--           -> redis -> reverb -> panel
+
+-- [F5-1] device: se il device si guasta, gli aggiornamenti in tempo reale non sono disponibili
+--          (atteso vero: punto critico)
+CTLSPEC AG (device.state = failed -> !realtime_ok)
+
+-- [F5-2] KNX listener: se si guasta, gli aggiornamenti in tempo reale non sono disponibili
+--          (atteso vero: punto critico)
+CTLSPEC AG (knx_listener.state = failed -> !realtime_ok)
+
+-- [F5-3] interfaccia KNX/IP: se si guasta, gli aggiornamenti in tempo reale non sono disponibili
+--          (atteso vero: punto critico)
+CTLSPEC AG (knx_ip_interface.state = failed -> !realtime_ok)
+
+-- [F5-4] broker: se il broker si guasta, gli aggiornamenti in tempo reale non sono disponibili
+--          (atteso vero: punto critico)
+CTLSPEC AG (broker.state = failed -> !realtime_ok)
+
+-- [F5-5] Core: se il Core si guasta, gli aggiornamenti in tempo reale non sono disponibili
+--          (atteso falso: non e' un punto critico; Reverb riceve gli eventi dall'EventAgent,
+--           non dal Core)
+CTLSPEC AG (core.state = failed -> !realtime_ok)
+
+-- [F5-6] Redis: se Redis si guasta, gli aggiornamenti in tempo reale non sono disponibili
+--          (atteso vero: punto critico; l'EventAgent scrive in Redis prima di inoltrare
+--           a Reverb, vedi il commento di F5)
+CTLSPEC AG (redis.state = failed -> !realtime_ok)
+
+-- [F5-7] EventAgent: se si guasta, gli aggiornamenti in tempo reale non sono disponibili
+--          (atteso vero: punto critico)
+CTLSPEC AG (event_agent.state = failed -> !realtime_ok)
+
+-- [F5-8] Reverb: se Reverb si guasta, gli aggiornamenti in tempo reale non sono disponibili
+--          (atteso vero: punto critico)
+CTLSPEC AG (reverb.state = failed -> !realtime_ok)
+
+-- [F5-9] pannello: se il pannello si guasta, gli aggiornamenti in tempo reale non sono disponibili
+--          (atteso vero: punto critico)
+CTLSPEC AG (panel.state = failed -> !realtime_ok)
+
+
+--======= F6 MODULI INSTALLATI =======--
+-- percorso: device (state_telemetry_agent) -> broker -> telemetry_agent -> redis -> core
+
+-- [F6-1] device: se il device si guasta, i moduli installati non sono disponibili
+--          (atteso vero: punto critico)
+CTLSPEC AG (device.state = failed -> !modules_ok)
+
+-- [F6-2] StateTelemetryAgent: se si guasta, i moduli installati non sono disponibili
+--          (atteso vero: punto critico)
+CTLSPEC AG (state_telemetry_agent.state = failed -> !modules_ok)
+
+-- [F6-3] broker: se il broker si guasta, i moduli installati non sono disponibili
+--          (atteso vero: punto critico)
+CTLSPEC AG (broker.state = failed -> !modules_ok)
+
+-- [F6-4] Core: se il Core si guasta, i moduli installati non sono disponibili
+--          (atteso vero: punto critico)
+CTLSPEC AG (core.state = failed -> !modules_ok)
+
+-- [F6-5] Redis: se Redis si guasta, i moduli installati non sono disponibili
+--          (atteso vero: punto critico)
+CTLSPEC AG (redis.state = failed -> !modules_ok)
+
+-- [F6-6] TelemetryAgent: se si guasta, i moduli installati non sono disponibili
+--          (atteso vero: punto critico)
+CTLSPEC AG (telemetry_agent.state = failed -> !modules_ok)
+
+
+--======= F7 PROVISIONING =======--
+-- percorso: device -> provisioner -> core (database) e provisioner -> broker (dynsec)
+
+-- [F7-1] device: se il device si guasta, il provisioning non e' disponibile
+--          (atteso vero: punto critico)
+CTLSPEC AG (device.state = failed -> !provisioning_ok)
+
+-- [F7-2] broker: se il broker si guasta, il provisioning non e' disponibile
+--          (atteso vero: punto critico)
+CTLSPEC AG (broker.state = failed -> !provisioning_ok)
+
+-- [F7-3] Core: se il Core si guasta, il provisioning non e' disponibile
+--          (atteso vero: punto critico)
+CTLSPEC AG (core.state = failed -> !provisioning_ok)
+
+-- [F7-4] Provisioner: se il Provisioner si guasta, il provisioning non e' disponibile
+--          (atteso vero: punto critico)
+CTLSPEC AG (provisioner.state = failed -> !provisioning_ok)
+
+
+--======= F8 LICENZE =======--
+-- percorso: core -> license_manager, oppure copia locale delle licenze nel database
+
+-- [F8-1] Core: se il Core si guasta, le licenze non sono disponibili
+--          (atteso vero: punto critico)
+CTLSPEC AG (core.state = failed -> !license_check_ok)
+
+-- [F8-2] License Manager: se il License Manager si guasta, le licenze non sono disponibili
+--          (atteso falso: non e' un punto critico; grazie alla copia locale, H6)
+CTLSPEC AG (license_manager.state = failed -> !license_check_ok)
+
+
+--======= SVILUPPI =======--
+-- realizzati nei modelli successivi:
+--   ciclo di riconnessione degli agent del device       -> 02_agent_cycles.smv, 03_platform.smv
+--   ambiente fisico (luce, pannello, interruttore)       -> 03_platform.smv
+--   perdita del comando, ripresa, primo provisioning,
+--   copia delle licenze variabile                        -> 03_platform.smv
+-- non realizzati:
+--   ciclo di vita degli agent del Core (riconnessione, terminazione, "sordo")
+--   comportamento interno di Redis (scadenza delle chiavi, PUBLISH) e del broker
+--   (sessione pulita, Last Will)
+--   messaggi alterati da un componente compromesso (guasti bizantini)

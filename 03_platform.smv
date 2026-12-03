@@ -14,16 +14,7 @@
 --   un guasto, il primo provisioning, lo stato online del dispositivo e la gestione
 --   delle licenze.
 --
--- Contesto:
---   e' il terzo modello di una serie costruita per gradi, in cui ogni modello e'
---   verificato prima di essere integrato nel successivo:
---     01_critical_points.smv  punti critici dei singoli componenti
---     02_agent_cycles.smv     ciclo di vita degli agent del dispositivo
---     03_platform.smv         integrazione dei due modelli precedenti
---
--- Convenzioni:
---   identificatori in inglese, commenti in italiano; le ipotesi sono numerate
---   (H1, H2, ...) e citate nei commenti delle proprieta'.
+
 --------------------------------------------------------------------------------
 
 -- Componenti:
