@@ -2,138 +2,175 @@
 -- Tesi di laurea triennale - Daniele Tontini
 -- Il focus e' un'unica azione, seguita lungo tutta la piattaforma: l'utente accende o spegne
 -- una luce dal pannello, e il pannello mostra lo stato della luce.
--- Unisce i due modelli precedenti: i punti critici (robustezza.smv) e il ciclo di
--- riconnessione degli agent del device (cicli_agent.smv). 
+-- Terzo modello del percorso (01_critical_points.smv -> 02_agent_cycles.smv -> 03_platform.smv):
+-- unisce i punti critici (01) e il ciclo di riconnessione degli agent del device (02).
+-- Identificatori in inglese, commenti in italiano.
 --
 -- Componenti:
---   pannello        = pannello web nel browser: invia i comandi e mostra lo stato della luce
---   core            = Core (applicazione Laravel con il suo database)
---   broker          = broker MQTT
---   device          = dispositivo (Logic Machine) su cui girano gli agent
---   command_agent   = agent del device che esegue i comandi (CommandAgent)
---   knx_listener    = agent del device che inoltra al broker gli eventi del bus KNX
---   gateway         = gateway KNX/IP fra il device e il bus
---   event_agent     = agent del core che riceve gli eventi KNX e li scrive in Redis
---   redis           = Redis: conserva l'ultimo valore della luce letto dal Core
---   provisioner     = consegna agli agent le credenziali MQTT
+--   panel                 = pannello web nel browser: invia i comandi e mostra lo stato della luce
+--   core                  = Core (applicazione Laravel con il suo database)
+--   broker                = broker MQTT
+--   device                = dispositivo (Logic Machine) su cui girano gli agent
+--   command_agent         = agent del device che esegue i comandi (CommandAgent)
+--   knx_listener          = agent del device che inoltra al broker gli eventi del bus KNX
+--   state_telemetry_agent = agent del device che pubblica lo stato online (StateTelemetryAgent,
+--                           con il Last Will); con il secondo canale riceve anche i riavvii
+--   knx_ip_interface      = interfaccia KNX/IP fra il device e il bus
+--   event_agent           = agent del Core che riceve gli eventi KNX e li scrive in Redis
+--   redis                 = Redis: conserva l'ultimo valore della luce letto dal Core
+--   provisioner           = consegna agli agent le credenziali MQTT
+--   license_manager       = License Manager: conosce lo stato vero delle licenze
 --
 -- Percorsi:
---   comando: pannello -> Core -> broker -> device (CommandAgent) -> gateway -> bus KNX -> luce
---   ritorno: luce -> bus KNX -> gateway -> device (KNX listener) -> broker -> event_agent
---            -> Redis -> Core -> pannello
+--   comando: panel -> core -> broker -> device (command_agent) -> knx_ip_interface -> bus KNX -> luce
+--   ritorno: luce -> bus KNX -> knx_ip_interface -> device (knx_listener) -> broker -> event_agent
+--            -> redis -> core -> panel
 --
--- Ingressi ambientali:
---   comando        = tasto premuto dall'utente nel pannello in questo passo
---   interruttore   = qualcuno preme l'interruttore fisico in questo passo
---   lo stato di ogni componente (funzionante, guasto, compromesso) e' libero
---   riavvio_remoto = scenario scelto all'inizio e mai modificato (FROZENVAR)
+-- Ingressi ambientali (liberi a ogni passo):
+--   command        = tasto premuto dall'utente nel pannello in questo passo
+--   wall_switch    = qualcuno preme l'interruttore fisico in questo passo
+--   module_command = in questo passo si usa un modulo con licenza
+--   command_lost   = il comando si perde lungo l'andata
+--   license_active = la licenza puo' essere revocata in qualunque momento
+--   lo stato di ogni componente (ok, failed, compromised) e' libero, nei limiti di H2 e H3
 --
--- Ipotesi:
---   modello di guasto: guasto = guasto silenzioso (il componente non risponde);
---   compromesso = guasto bizantino, che per ora si comporta come funzionante
---   al massimo due componenti non funzionanti alla volta (INVAR)
---   ogni componente prima o poi torna a funzionare (JUSTICE)
---   un comando o un evento attraversa tutto il suo percorso in un solo passo: arriva se
---   in quel passo tutti i componenti del percorso sono disponibili, altrimenti e' perso
---   (nessun ritentativo: il Core non ritenta e gli agent usano la sessione pulita)
---   il pannello mostra l'ultimo valore arrivato in Redis: un evento perso non viene
---   recuperato finche' la luce non cambia di nuovo (nessuna rilettura periodica;
---   da chiarire con il tutor)
---   l'interruttore fisico e' collegato al bus KNX (configurazione di produzione):
---   agisce sulla luce anche senza cloud, e il suo telegramma segue il percorso di ritorno
---   se nello stesso passo arrivano un comando e una pressione dell'interruttore, vale il comando
---   i due agent del device hanno lo stesso ciclo (provisioning, connessione, operativo),
---   ricavato dallo switch dei rispettivi main.php; BOOT, attese e contatori sono astratti
---   il riavvio da remoto e' un meccanismo previsto, non ancora implementato: e' un comando
---   come gli altri, quindi lo riceve ed esegue il CommandAgent. Ne segue che il CommandAgent
---   puo' riavviare gli altri agent del device ma non se stesso: se si blocca, non esiste
---   nessun modo di farlo ripartire da remoto (serve un intervento sul posto, non modellato)
---   i componenti sono indipendenti: non e' modellato il guasto di una macchina che ne
---   ospita piu' di uno (es. Core e Redis sullo stesso server; da chiarire con il tutor)
---   Estensioni previste: vedi le sezioni "DA FARE"
+-- Scenari (FROZENVAR: scelti all'inizio e mai modificati; NuSMV li verifica tutti):
+--   remote_restart         = esiste il riavvio da remoto degli agent del device
+--   second_restart_channel = anche lo StateTelemetryAgent riceve i comandi di riavvio
+--   license_cache_expiry   = la copia locale delle licenze scade (oggi no, previsto in futuro)
 --
--- Le proprieta' sono numerate per categoria (C = controllo del modello, CM = comando,
--- PC = punti critici, AL = allineamento fra luce e pannello, R = ripresa,
--- SA = stallo del CommandAgent, PP = primo provisioning);
--- per ognuna sono indicati cosa verifica e il risultato atteso
+-- Ipotesi (citate nei commenti delle proprieta' come H1, H2, ...):
+--   H1  modello di guasto: failed = guasto silenzioso (il componente non risponde);
+--       compromised = guasto bizantino, che per ora si comporta come ok ovunque
+--       tranne nel License Manager
+--   H2  al massimo due componenti non ok alla volta (INVAR)
+--   H3  ogni componente prima o poi torna ok (JUSTICE); un agent del device solo se
+--       un riavvio da remoto puo' raggiungerlo
+--   H4  un messaggio attraversa tutto il suo percorso in un solo passo: arriva se in quel
+--       passo tutti i componenti del percorso sono disponibili, altrimenti e' perso
+--       (nessun ritentativo: il Core non ritenta e gli agent usano la sessione pulita)
+--   H5  [PROVVISORIA] la perdita senza guasti e' modellata solo all'andata (command_lost),
+--       e non all'infinito (JUSTICE); al ritorno un evento si perde solo per un guasto
+--       (da togliere quando si modella la perdita al ritorno)
+--   H6  il pannello non e' ottimistico (confermato dal tutor): mostra l'ultimo valore
+--       arrivato in Redis tramite l'EventAgent; un evento perso non viene recuperato
+--       finche' la luce non cambia di nuovo (nessuna rilettura periodica)
+--   H7  l'interruttore fisico e' collegato al bus KNX: agisce sulla luce anche senza cloud,
+--       e il suo telegramma segue il percorso di ritorno; se nello stesso passo arrivano
+--       un comando e una pressione dell'interruttore, vale il comando
+--   H8  i tre agent del device hanno lo stesso ciclo (provisioning, connessione, operativo),
+--       ricavato dallo switch dei rispettivi main.php; BOOT, attese e contatori sono astratti;
+--       il tunnel KNX del listener (modellato in 02_agent_cycles.smv) qui e' astratto
+--   H9  il riavvio da remoto e' un comando: segue il percorso del comando fino a un agent
+--       che riceve i riavvii (il CommandAgent, oppure lo StateTelemetryAgent con il secondo
+--       canale); un agent non puo' riavviare se stesso; se sono bloccati tutti gli agent
+--       che ricevono i riavvii serve un intervento sul posto (non modellato)
+--   H10 failed rappresenta il blocco del processo: il riavvio automatico di Linux dopo
+--       un crash non e' modellato separatamente
+--   H11 i componenti sono indipendenti: non e' modellato il guasto di una macchina che ne
+--       ospita piu' di uno (es. Core e Redis sullo stesso server; da chiarire con il tutor)
+--   H12 il comando del modulo con licenza segue lo stesso percorso del comando della luce,
+--       interfaccia KNX/IP compresa; il Core controlla la sua copia locale della licenza,
+--       non il License Manager a ogni comando
+--   H13 la copia locale e' aggiornata da licence:retrieve: con il License Manager ok riporta
+--       lo stato vero (fail-closed), con il License Manager irraggiungibile resta com'e'
+--       (fail-open); la revoca e' definitiva (dissociazione e riassociazione non modellate)
+--   H14 lo stato all'avvio e' fissato: tutti i componenti ok, agent in provisioning,
+--       luce spenta, utente MQTT assente, licenza attiva (vedi la nota su PP)
+--
+-- Limiti noti:
+--   device_online descrive la connessione dello StateTelemetryAgent al broker, non quello
+--   che vede il pannello (che passa anche da StateAgent, Redis e Core)
+--   il percorso di ritorno arriva al pannello tramite Redis e Core (valore all'apertura,
+--   funzione F4 di 01_critical_points.smv); l'aggiornamento in tempo reale tramite Reverb
+--   (funzione F5) non e' modellato
+--
+-- Le proprieta' sono numerate per categoria:
+--   C  = controllo del modello          CM = comando
+--   PC = punti critici del comando      AL = allineamento fra luce e pannello
+--   R  = ripresa                        SA = stallo del CommandAgent
+--   PP = primo provisioning             ON = stato online
+--   SC = secondo canale di riavvio      LI = licenze
+-- Per ognuna sono indicati cosa verifica, lo schema (raggiungibilita', safety, liveness,
+-- raggiungibilita' estesa, stallo) e il risultato atteso.
 
 
 --======= MODELLO DEL COMPONENTE =======--
 -- stampo per i componenti che hanno solo uno stato
-MODULE componente
+MODULE component
 
 VAR
--- stato del componente
---   funzionante = risponde correttamente
---   guasto      = non risponde (guasto silenzioso)
---   compromesso = risponde in modo scorretto (guasto bizantino)
-stato : {funzionante, guasto, compromesso};
+-- stato del componente (H1)
+--   ok          = risponde correttamente
+--   failed      = non risponde (guasto silenzioso)
+--   compromised = risponde in modo scorretto (guasto bizantino)
+state : {ok, failed, compromised};
 
 ASSIGN
-init(stato) := funzionante;                         -- all'avvio tutto funziona
+init(state) := ok;                          -- all'avvio tutto funziona (H14)
 
-next(stato) := {funzionante, guasto, compromesso};  -- i guasti compaiono e spariscono liberamente
+next(state) := {ok, failed, compromised};   -- i guasti compaiono e spariscono liberamente
 
 
---======= MODELLO DEL CICLO DEGLI AGENT =======--
--- ciclo comune agli agent del device (verificato sui main.php)
--- puo_essere_riavviato: vero quando in questo passo un riavvio da remoto puo' raggiungere l'agent
-MODULE ciclo_agent(device, provisioner, core, broker, puo_essere_riavviato, utente_mqtt)
+--======= MODELLO DEGLI AGENT DEL DEVICE =======--
+-- ciclo comune agli agent del device (H8, verificato sui main.php)
+-- restart_available: vero quando in questo passo un riavvio da remoto puo' raggiungere l'agent
+MODULE device_agent(device, provisioner, core, broker, restart_available, mqtt_user)
 
 VAR
 -- stato del processo dell'agent
---   funzionante = in esecuzione
---   guasto      = bloccato o terminato
---   compromesso = in esecuzione ma con comportamento scorretto
-stato : {funzionante, guasto, compromesso};
+--   ok          = in esecuzione
+--   failed      = bloccato o terminato (H10)
+--   compromised = in esecuzione ma con comportamento scorretto
+state : {ok, failed, compromised};
 
 -- fase del ciclo (stato dello switch in main.php)
 --   provisioning = CLOUD_SYNC:   richiede le credenziali al Provisioner
---   connessione  = MQTT_CONNECT: si connette al broker
---   operativo    = RUN:          scambia messaggi con il broker
-fase  : {provisioning, connessione, operativo};
+--   connecting   = MQTT_CONNECT: si connette al broker
+--   running      = RUN:          scambia messaggi con il broker
+phase : {provisioning, connecting, running};
 
 DEFINE
 -- vero quando l'agent puo' ricevere o inviare messaggi in questo passo
-pronto := fase = operativo & stato != guasto;
+ready := phase = running & state != failed;
 
 -- vero quando l'agent sta chiedendo le credenziali al Provisioner
-richiede_credenziali := fase = provisioning & stato != guasto & device.stato != guasto;
+requesting_credentials := phase = provisioning & state != failed & device.state != failed;
 
 ASSIGN
-init(stato) := funzionante;   -- il processo parte in esecuzione
-init(fase)  := provisioning;  -- la prima cosa che fa e' chiedere le credenziali
+init(state) := ok;             -- il processo parte in esecuzione
+init(phase) := provisioning;   -- la prima cosa che fa e' chiedere le credenziali
 
-next(stato) :=
+next(state) :=
   case
 
   -- BLOCCATO
-     stato = guasto & puo_essere_riavviato                 : {guasto, funzionante};  -- il riavvio da remoto puo' arrivare
-     stato = guasto                                        : guasto;                 -- nessuno puo' riavviarlo: resta bloccato
+     state = failed & restart_available                    : {failed, ok};  -- il riavvio da remoto puo' arrivare
+     state = failed                                        : failed;        -- nessuno puo' riavviarlo: resta bloccato
 
-  TRUE                                                     : {funzionante, guasto, compromesso};  -- altrimenti lo stato e' libero
+  TRUE                                                     : {ok, failed, compromised};  -- altrimenti lo stato e' libero
   esac;
 
-next(fase) :=
+next(phase) :=
   case
 
   -- RIAVVIO (del device o del processo: si riparte da BOOT)
-     device.stato = guasto | stato = guasto                : provisioning;
+     device.state = failed | state = failed                : provisioning;
 
   -- PROVISIONING (getCredentials al Provisioner, che interroga il Core)
   -- al primo provisioning serve anche il broker, per creare l'utente MQTT
-     fase = provisioning & provisioner.stato != guasto
-                         & core.stato != guasto  & (utente_mqtt = presente | broker.stato != guasto)   : connessione;   -- credenziali ottenute
-     fase = provisioning                                   : provisioning;  -- fallito: riprova
+     phase = provisioning & provisioner.state != failed
+                          & core.state != failed & (mqtt_user = present | broker.state != failed)  : connecting;   -- credenziali ottenute
+     phase = provisioning                                  : provisioning;  -- fallito: riprova
 
   -- CONNESSIONE (al broker)
-     fase = connessione & broker.stato != guasto           : operativo;     -- connesso
-     fase = connessione                                    : {connessione, provisioning};  -- riprova, o tentativi finiti
+     phase = connecting & broker.state != failed           : running;       -- connesso
+     phase = connecting                                    : {connecting, provisioning};  -- riprova, o tentativi finiti
 
   -- OPERATIVO
-     fase = operativo & broker.stato = guasto              : provisioning;  -- errore: torna al provisioning
+     phase = running & broker.state = failed               : provisioning;  -- errore: torna al provisioning
 
-  TRUE                                                     : fase;          -- resta nella fase attuale
+  TRUE                                                     : phase;         -- resta nella fase attuale
   esac;
 
 
@@ -142,514 +179,531 @@ next(fase) :=
 MODULE main
 
 FROZENVAR
-riavvio_remoto  : boolean;      -- ipotesi: gli agent del device possono essere riavviati dal cloud;
-                                -- NuSMV verifica entrambi gli scenari, con e senza il meccanismo
+remote_restart         : boolean;   -- gli agent del device possono essere riavviati dal cloud (H9)
+second_restart_channel : boolean;   -- contromisura: anche lo StateTelemetryAgent riceve
+                                    -- i comandi di riavvio (solo quelli)
+license_cache_expiry   : boolean;   -- FALSE = oggi: la copia locale delle licenze non scade
+                                    -- TRUE  = previsto: la copia scade se non viene rinnovata
 
-secondo_canale  : boolean;      -- contromisura: e' stato implementato un secondo agent(StateTelemetryAgent)
-                                -- in grado di ricevere comandi di riavvio  
-
-scadenza_copia  : boolean;      -- FALSE = dev: la copia locale delle licenze non scade
-                                -- TRUE  = in produzione: la copia scade se non viene aggiornata(rinnovata)
 VAR
 -- ingressi ambientali
---   comando: tasto premuto dall'utente nel pannello in questo passo
---     nessuno = nessun tasto premuto
---     accendi = richiesta di accendere la luce
---     spegni  = richiesta di spegnere la luce
-comando         : {nessuno, accendi, spegni};
+--   command: tasto premuto dall'utente nel pannello in questo passo
+--     none     = nessun tasto premuto
+--     turn_on  = richiesta di accendere la luce
+--     turn_off = richiesta di spegnere la luce
+command        : {none, turn_on, turn_off};
 
-interruttore    : boolean;      -- qualcuno preme l'interruttore fisico 
-comando_modulo  : boolean;      -- si ha necessità di un modulo con licenza 
-comando_perso   : boolean;      -- il comando si perde lungo l'andata anche con tutti i componenti funzionanti
-                              
+wall_switch    : boolean;   -- qualcuno preme l'interruttore fisico (H7)
+module_command : boolean;   -- in questo passo si usa un modulo con licenza (H12)
+command_lost   : boolean;   -- il comando si perde lungo l'andata anche con tutti i componenti ok (H5)
 
 -- utente MQTT del device (creato dal Provisioner al primo provisioning)
---   assente  = device registrato nel Core con il suo canale, ma senza credenziali MQTT
---   presente = credenziali salvate nel Core e utente creato sul broker, con i permessi
---              limitati al canale del device
-utente_mqtt     : {assente, presente};
+--   absent  = device registrato nel Core con il suo canale, ma senza credenziali MQTT
+--   present = credenziali salvate nel Core e utente creato sul broker, con i permessi
+--             limitati al canale del device
+mqtt_user      : {absent, present};
 
 -- licenza di un modulo opzionale
-licenza_attiva  : boolean;      -- stato vero della licenza sul License Manager (FALSE = revocata)
+license_active : boolean;   -- stato vero della licenza sul License Manager (FALSE = revocata)
 -- copia locale della licenza nel database del Core
---   valida  = il modulo puo' essere usato
---   scaduta = non aggiornata in tempo, oppure cancellata ("nessuna licenza")
-copia_licenza   : {valida, scaduta};
+--   valid   = il modulo puo' essere usato
+--   expired = non aggiornata in tempo, oppure cancellata ("nessuna licenza")
+license_cache  : {valid, expired};
 
 -- la luce
-luce_impianto   : boolean;      -- stato vero della luce nell'impianto 
-luce_pannello   : boolean;      -- stato della luce mostrato nel pannello (ultimo valore arrivato in Redis)
+light_actual   : boolean;   -- stato vero della luce nell'impianto
+light_shown    : boolean;   -- stato della luce mostrato nel pannello (ultimo valore arrivato in Redis, H6)
 
 -- componenti
-pannello        : componente;   -- pannello web nel browser
-core            : componente;   -- Core con il suo database
-broker          : componente;   -- broker MQTT
-device          : componente;   -- dispositivo (Logic Machine)
-command_agent   : ciclo_agent(device, provisioner, core, broker, riavvio_agent, utente_mqtt);  -- esegue i comandi; non puo' riavviare se stesso
-knx_listener    : ciclo_agent(device, provisioner, core, broker, riavvio_agent, utente_mqtt);  -- inoltra gli eventi del bus KNX
-stt_agent       : ciclo_agent(device, provisioner, core, broker, riavvio_agent, utente_mqtt);  -- pubblica lo stato online; con il secondo canale riceve anche i riavvii
-gateway         : componente;   -- gateway KNX/IP
-event_agent     : componente;   -- agent del core che scrive gli eventi KNX in Redis
-redis           : componente;   -- Redis
-provisioner     : componente;   -- consegna le credenziali agli agent
-license_mgr     : componente;   -- License Manager: conosce lo stato vero delle licenze
+panel                 : component;   -- pannello web nel browser
+core                  : component;   -- Core con il suo database
+broker                : component;   -- broker MQTT
+device                : component;   -- dispositivo (Logic Machine)
+command_agent         : device_agent(device, provisioner, core, broker, restart_reachable, mqtt_user);  -- esegue i comandi; non puo' riavviare se stesso
+knx_listener          : device_agent(device, provisioner, core, broker, restart_reachable, mqtt_user);  -- inoltra gli eventi del bus KNX
+state_telemetry_agent : device_agent(device, provisioner, core, broker, restart_reachable, mqtt_user);  -- pubblica lo stato online; con il secondo canale riceve anche i riavvii
+knx_ip_interface      : component;   -- interfaccia KNX/IP
+event_agent           : component;   -- agent del Core che scrive gli eventi KNX in Redis
+redis                 : component;   -- Redis
+provisioner           : component;   -- consegna le credenziali agli agent
+license_manager       : component;   -- conosce lo stato vero delle licenze
+
 DEFINE
+-- vero quando tutti i componenti del percorso del comando sono disponibili (H4)
+-- percorso: panel -> core -> broker -> device (command_agent) -> knx_ip_interface -> bus KNX
+command_path_ok := panel.state != failed & core.state != failed & broker.state != failed
+                 & device.state != failed & command_agent.ready & knx_ip_interface.state != failed;
+
 -- vero quando un comando premuto in questo passo arriva fino alla luce
--- percorso: pannello -> Core -> broker -> device (CommandAgent) -> gateway -> bus KNX
-percorso_comando := pannello.stato != guasto & core.stato != guasto & broker.stato != guasto
-                  & device.stato != guasto & command_agent.pronto & gateway.stato != guasto;
-comando_consegnato := comando != nessuno & percorso_comando & !comando_perso;
+command_delivered := command != none & command_path_ok & !command_lost;
 
 -- vero quando un comando per il modulo con licenza arriva al device:
--- stesso percorso del comando della luce, piu' il controllo della copia locale della licenza
--- (il Core controlla la sua copia nel database, non chiede al License Manager a ogni comando)
-comando_modulo_consegnato := comando_modulo & percorso_comando & !comando_perso & copia_licenza = valida;
+-- stesso percorso del comando della luce, piu' il controllo della copia locale della licenza (H12)
+module_command_delivered := module_command & command_path_ok & !command_lost & license_cache = valid;
 
+-- vero quando in questo passo un riavvio da remoto puo' raggiungere un agent del device (H9):
+-- e' un comando, quindi segue il percorso del comando fino a un agent che riceve i riavvii:
+-- il CommandAgent, oppure lo StateTelemetryAgent con il secondo canale
+restart_reachable := remote_restart & panel.state != failed & core.state != failed
+                   & broker.state != failed & device.state != failed
+                   & (command_agent.ready | (second_restart_channel & state_telemetry_agent.ready));
 
--- vero quando in questo passo un riavvio da remoto puo' raggiungere un agent del device:
--- e' un comando, quindi segue il percorso del comando fino a un agent
--- che riceve i riavvii: il CommandAgent, oppure lo StateTelemetryAgent con il secondo canale
-riavvio_agent := riavvio_remoto & pannello.stato != guasto & core.stato != guasto
-               & broker.stato != guasto & device.stato != guasto
-               & (command_agent.pronto | (secondo_canale & stt_agent.pronto));
-
--- vero quando un cambiamento della luce in questo passo arriva fino al pannello
--- percorso: bus KNX -> gateway -> device (KNX listener) -> broker -> event_agent -> Redis -> Core -> pannello
-evento_consegnato := gateway.stato != guasto & device.stato != guasto & knx_listener.pronto
-                   & broker.stato != guasto & event_agent.stato != guasto & redis.stato != guasto
-                   & core.stato != guasto & pannello.stato != guasto;
+-- vero quando un cambiamento della luce in questo passo arriva fino al pannello (H4, H5)
+-- percorso: bus KNX -> knx_ip_interface -> device (knx_listener) -> broker -> event_agent
+--           -> redis -> core -> panel
+event_delivered := knx_ip_interface.state != failed & device.state != failed & knx_listener.ready
+                 & broker.state != failed & event_agent.state != failed & redis.state != failed
+                 & core.state != failed & panel.state != failed;
 
 -- il device risulta online: lo StateTelemetryAgent e' connesso al broker
 -- (e' l'unico agent con il Last Will: se la connessione cade, il broker pubblica "offline")
-device_online := stt_agent.pronto & device.stato != guasto & broker.stato != guasto;
+-- limite: non e' quello che vede il pannello, vedi l'intestazione
+device_online := state_telemetry_agent.ready & device.state != failed & broker.state != failed;
 
 -- vero quando il pannello mostra lo stato vero della luce
-allineato := luce_pannello = luce_impianto;
+panel_in_sync := light_shown = light_actual;
 
 -- vero quando in questo passo avviene il primo provisioning: l'utente non esiste ancora,
 -- almeno un agent chiede le credenziali, e Provisioner, Core e broker possono crearlo
-primo_provisioning := utente_mqtt = assente
-                    & (command_agent.richiede_credenziali | knx_listener.richiede_credenziali | stt_agent.richiede_credenziali)
-                    & provisioner.stato != guasto & core.stato != guasto & broker.stato != guasto;
+first_provisioning := mqtt_user = absent
+                    & (command_agent.requesting_credentials | knx_listener.requesting_credentials
+                       | state_telemetry_agent.requesting_credentials)
+                    & provisioner.state != failed & core.state != failed & broker.state != failed;
 
 
 
 ASSIGN
-init(luce_impianto) := FALSE;   -- la luce parte spenta
-init(luce_pannello) := FALSE;   -- e il pannello la mostra spenta
-init(utente_mqtt)   := assente; -- il device non ha ancora chiesto le credenziali
-init(licenza_attiva) := TRUE;   -- all'avvio la licenza e' pagata
-init(copia_licenza)  := valida; -- e la copia locale la riporta
+init(light_actual)   := FALSE;    -- la luce parte spenta
+init(light_shown)    := FALSE;    -- e il pannello la mostra spenta
+init(mqtt_user)      := absent;   -- il device non ha ancora chiesto le credenziali
+init(license_active) := TRUE;     -- all'avvio la licenza e' pagata
+init(license_cache)  := valid;    -- e la copia locale la riporta
 
 
 
-next(luce_impianto) :=
+next(light_actual) :=
   case
 
   -- COMANDO DAL PANNELLO
-     comando = accendi & comando_consegnato   : TRUE;            -- il comando arriva: luce accesa
-     comando = spegni  & comando_consegnato   : FALSE;           -- il comando arriva: luce spenta
+     command = turn_on  & command_delivered   : TRUE;           -- il comando arriva: luce accesa
+     command = turn_off & command_delivered   : FALSE;          -- il comando arriva: luce spenta
 
-  -- INTERRUTTORE FISICO
-     interruttore                             : !luce_impianto;  -- sul bus KNX: funziona anche senza cloud
+  -- INTERRUTTORE FISICO (H7)
+     wall_switch                              : !light_actual;  -- sul bus KNX: funziona anche senza cloud
 
-  TRUE                                        : luce_impianto;   -- la luce non cambia da sola
+  TRUE                                        : light_actual;   -- la luce non cambia da sola
   esac;
 
-next(luce_pannello) :=
+next(light_shown) :=
   case
 
-  -- EVENTO KNX
-     next(luce_impianto) != luce_impianto & evento_consegnato : next(luce_impianto);  -- la luce cambia e l'evento arriva
-                                                                             -- (se non arriva, l'evento e' perso)
+  -- EVENTO KNX (H6)
+     next(light_actual) != light_actual & event_delivered  : next(light_actual);  -- la luce cambia e l'evento arriva
+                                                                                    -- (se non arriva, l'evento e' perso)
 
-  TRUE                                                  : luce_pannello;     -- il pannello mostra l'ultimo valore ricevuto
+  TRUE                                                     : light_shown;         -- il pannello mostra l'ultimo valore ricevuto
   esac;
 
-next(utente_mqtt) :=
-   case
+next(mqtt_user) :=
+  case
 
-  -- primo provisioning
-     primo_provisioning                   :     presente;
+  -- PRIMO PROVISIONING
+     first_provisioning                       : present;     -- il Provisioner crea l'utente sul broker
 
-   TRUE                                   :     utente_mqtt;   -- se esiste gia' rimane quello o se e' assente
-   esac;
+  TRUE                                        : mqtt_user;   -- altrimenti resta com'e'
+  esac;
 
-
--- la licenza puo' essere revocata in qualunque momento
-next(licenza_attiva) :=
+-- la licenza puo' essere revocata in qualunque momento (H13)
+next(license_active) :=
   case
 
   -- REVOCA
-     licenza_attiva                                          : {TRUE, FALSE};  -- resta attiva o viene revocata
+     license_active                           : {TRUE, FALSE};  -- resta attiva o viene revocata
 
-  TRUE                                                       : FALSE;          -- gia' revocata: resta revocata
+  TRUE                                        : FALSE;          -- gia' revocata: resta revocata
   esac;
 
 -- la copia locale viene aggiornata da licence:retrieve, che il Core esegue
--- interrogando il License Manager
-next(copia_licenza) :=
+-- interrogando il License Manager (H13)
+next(license_cache) :=
   case
 
   -- LICENSE MANAGER COMPROMESSO (risponde in modo scorretto)
-     license_mgr.stato = compromesso & core.stato != guasto  : {valida, scaduta};  -- puo' dire il falso in entrambi i sensi
+     license_manager.state = compromised & core.state != failed  : {valid, expired};  -- puo' dire il falso in entrambi i sensi
 
-  -- LICENSE MANAGER FUNZIONANTE (risponde con lo stato vero della licenza)
-     license_mgr.stato = funzionante & core.stato != guasto
-                                     & licenza_attiva        : valida;             -- licenza presente: copia aggiornata
-     license_mgr.stato = funzionante & core.stato != guasto  : scaduta;            -- "nessuna licenza": copia cancellata (fail-closed)
+  -- LICENSE MANAGER OK (risponde con lo stato vero della licenza)
+     license_manager.state = ok & core.state != failed
+                                & license_active                 : valid;             -- licenza presente: copia aggiornata
+     license_manager.state = ok & core.state != failed           : expired;           -- "nessuna licenza": copia cancellata (fail-closed)
 
   -- LICENSE MANAGER NON RAGGIUNGIBILE (o Core guasto: licence:retrieve non gira)
-     scadenza_copia & copia_licenza = valida                 : {valida, scaduta};  -- con la scadenza, la copia puo' scadere
+     license_cache_expiry & license_cache = valid                : {valid, expired};  -- con la scadenza, la copia puo' scadere
 
-  TRUE                                                       : copia_licenza;      -- fail-open: resta la copia locale
+  TRUE                                                           : license_cache;     -- fail-open: resta la copia locale
   esac;
 
 
--- al massimo due componenti non funzionanti alla volta: con uno solo, la dipendenza
+-- H2: al massimo due componenti non ok alla volta; con uno solo, la dipendenza
 -- del riavvio da remoto dal CommandAgent e dal resto del percorso non emergerebbe mai
-INVAR toint(pannello.stato != funzionante) + toint(core.stato != funzionante)
-    + toint(broker.stato != funzionante) + toint(device.stato != funzionante)
-    + toint(command_agent.stato != funzionante) + toint(knx_listener.stato != funzionante)
-    + toint(stt_agent.stato != funzionante) + toint(gateway.stato != funzionante) 
-    + toint(event_agent.stato != funzionante) + toint(redis.stato != funzionante) 
-    + toint(provisioner.stato != funzionante) + toint(license_mgr.stato != funzionante) <= 2
+INVAR toint(panel.state != ok) + toint(core.state != ok)
+    + toint(broker.state != ok) + toint(device.state != ok)
+    + toint(command_agent.state != ok) + toint(knx_listener.state != ok)
+    + toint(state_telemetry_agent.state != ok) + toint(knx_ip_interface.state != ok)
+    + toint(event_agent.state != ok) + toint(redis.state != ok)
+    + toint(provisioner.state != ok) + toint(license_manager.state != ok) <= 2
 
--- fairness dei componenti: prima o poi tornano a funzionare; senza, i controesempi
+-- H3: fairness dei componenti, prima o poi tornano a funzionare; senza, i controesempi
 -- sarebbero banali (un componente che resta guasto per sempre)
-JUSTICE pannello.stato = funzionante
-JUSTICE core.stato = funzionante
-JUSTICE broker.stato = funzionante
-JUSTICE device.stato = funzionante
-JUSTICE gateway.stato = funzionante
-JUSTICE event_agent.stato = funzionante
-JUSTICE redis.stato = funzionante
-JUSTICE provisioner.stato = funzionante
-JUSTICE license_mgr.stato = funzionante
--- fairness dei messaggi: non tutti i comandi si perdono per sempre
-JUSTICE !comando_perso
+JUSTICE panel.state = ok
+JUSTICE core.state = ok
+JUSTICE broker.state = ok
+JUSTICE device.state = ok
+JUSTICE knx_ip_interface.state = ok
+JUSTICE event_agent.state = ok
+JUSTICE redis.state = ok
+JUSTICE provisioner.state = ok
+JUSTICE license_manager.state = ok
 
--- fairness degli agent del device: se il riavvio da remoto resta possibile, prima o poi arriva
+-- H5: fairness dei messaggi, non tutti i comandi si perdono per sempre
+JUSTICE !command_lost
+
+-- H3: fairness degli agent del device, se il riavvio da remoto resta possibile prima o poi arriva
 -- (per il CommandAgent solo con il secondo canale: senza, nessuno puo' farlo ripartire)
-JUSTICE command_agent.stato != guasto | !riavvio_agent
-JUSTICE knx_listener.stato  != guasto | !riavvio_agent
-JUSTICE stt_agent.stato     != guasto | !riavvio_agent
+JUSTICE command_agent.state         != failed | !restart_reachable
+JUSTICE knx_listener.state          != failed | !restart_reachable
+JUSTICE state_telemetry_agent.state != failed | !restart_reachable
 
 
 --======= CONTROLLO DEL MODELLO =======--
 
--- [C1] la luce puo' accendersi con un comando dal pannello (atteso vero)
-CTLSPEC EF (comando = accendi & comando_consegnato)
+-- [C1] la luce puo' accendersi con un comando dal pannello
+--      - raggiungibilita' (atteso vero)
+CTLSPEC EF (command = turn_on & command_delivered)
 
--- [C2] il pannello puo' mostrare la luce accesa quando e' accesa (atteso vero)
-CTLSPEC EF (luce_impianto & luce_pannello)
+-- [C2] il pannello puo' mostrare la luce accesa quando e' accesa
+--      - raggiungibilita' (atteso vero)
+CTLSPEC EF (light_actual & light_shown)
 
--- [C3] entrambi gli agent possono essere pronti insieme (atteso vero)
-CTLSPEC EF (command_agent.pronto & knx_listener.pronto)
+-- [C3] il CommandAgent e il KNX listener possono essere pronti insieme
+--      - raggiungibilita' (atteso vero)
+CTLSPEC EF (command_agent.ready & knx_listener.ready)
 
 
 --======= COMANDO =======--
 
--- [CM1] accensione: se il comando accendi viene consegnato, al passo dopo la luce e' accesa
---       (atteso vero)
-CTLSPEC AG ((comando = accendi & comando_consegnato) -> AX luce_impianto)
+-- [CM1] accensione: se il comando turn_on viene consegnato, al passo dopo la luce e' accesa
+--       - safety (atteso vero)
+CTLSPEC AG ((command = turn_on & command_delivered) -> AX light_actual)
 
--- [CM2] spegnimento: se il comando spegni viene consegnato, al passo dopo la luce e' spenta
---       (atteso vero)
-CTLSPEC AG ((comando = spegni & comando_consegnato) -> AX !luce_impianto)
+-- [CM2] spegnimento: se il comando turn_off viene consegnato, al passo dopo la luce e' spenta
+--       - safety (atteso vero)
+CTLSPEC AG ((command = turn_off & command_delivered) -> AX !light_actual)
 
 -- [CM3] nessuna accensione spontanea: senza comando consegnato e senza interruttore,
---       la luce spenta resta spenta (atteso vero)
-CTLSPEC AG ((!luce_impianto & !comando_consegnato & !interruttore) -> AX !luce_impianto)
+--       la luce spenta resta spenta - safety (atteso vero)
+CTLSPEC AG ((!light_actual & !command_delivered & !wall_switch) -> AX !light_actual)
 
 -- [CM4] nessuno spegnimento spontaneo: senza comando consegnato e senza interruttore,
---       la luce accesa resta accesa (atteso vero)
-CTLSPEC AG ((luce_impianto & !comando_consegnato & !interruttore) -> AX luce_impianto)
+--       la luce accesa resta accesa - safety (atteso vero)
+CTLSPEC AG ((light_actual & !command_delivered & !wall_switch) -> AX light_actual)
 
--- [CM5] comando perso: un comando premuto con il pannello funzionante puo' non arrivare
---       (atteso vero: basta un componente del percorso non disponibile; nessuno ritenta)
-CTLSPEC EF (comando = accendi & pannello.stato = funzionante & !comando_consegnato)
+-- [CM5] comando non consegnato: un comando premuto con il pannello ok puo' non arrivare,
+--       per qualunque causa (un componente del percorso guasto oppure la perdita)
+--       - raggiungibilita' (atteso vero: nessuno ritenta, H4)
+CTLSPEC EF (command = turn_on & panel.state = ok & !command_delivered)
 
 -- [CM6] interruttore senza cloud: con il broker guasto l'interruttore accende comunque la luce
---       (atteso vero: l'interruttore agisce sul bus KNX)
-CTLSPEC AG ((broker.stato = guasto & interruttore & !luce_impianto) -> AX luce_impianto)
+--       - safety (atteso vero: l'interruttore agisce sul bus KNX, H7)
+CTLSPEC AG ((broker.state = failed & wall_switch & !light_actual) -> AX light_actual)
 
 -- [CM7] perdita senza guasti: con il percorso del comando disponibile, la luce si accende
---       al passo dopo - safety (AX)
---       (atteso falso: il comando si puo' perdere anche con tutti i componenti funzionanti)
-CTLSPEC AG ((comando = accendi & percorso_comando & !luce_impianto) -> AX luce_impianto)
+--       al passo dopo - safety
+--       (atteso falso: il comando si puo' perdere anche con tutti i componenti ok, H5)
+CTLSPEC AG ((command = turn_on & command_path_ok & !light_actual) -> AX light_actual)
 
 -- [CM8] perdita visibile: se il comando si perde, il pannello resta coerente con la luce
---       - safety (AX)
---       (atteso vero: la luce non cambia e il pannello continua a mostrarla com'e')
-CTLSPEC AG ((comando != nessuno & percorso_comando & comando_perso & !interruttore & allineato)
-            -> AX allineato)
+--       - safety (atteso vero: la luce non cambia e il pannello continua a mostrarla com'e')
+CTLSPEC AG ((command != none & command_path_ok & command_lost & !wall_switch & panel_in_sync)
+            -> AX panel_in_sync)
 
--- [CM9] il comando si puo' perdere con entrambi i percorsi disponibili e il pannello
---       allineato - raggiungibilita' (atteso vero)
-CTLSPEC EF (comando = accendi & percorso_comando & comando_perso & !luce_impianto & allineato)
+-- [CM9] perdita senza guasti: a differenza di [CM5], la causa e' solo la perdita, con il
+--       percorso disponibile e il pannello allineato - raggiungibilita' (atteso vero, H5)
+CTLSPEC EF (command = turn_on & command_path_ok & command_lost & !light_actual & panel_in_sync)
+
 
 --======= PUNTI CRITICI DEL COMANDO =======--
--- vero = il componente e' un punto critico: se si guasta, nessun comando arriva alla luce
--- falso = non lo e': il controesempio mostra il componente guasto e il percorso disponibile
+-- tutte safety; vero = il componente e' un punto critico: se si guasta, nessun comando
+-- arriva alla luce; falso = non lo e': il controesempio mostra il componente guasto
+-- e il percorso disponibile
 
 -- [PC1] pannello (atteso vero)
-CTLSPEC AG (pannello.stato = guasto -> !percorso_comando)
+CTLSPEC AG (panel.state = failed -> !command_path_ok)
 
 -- [PC2] Core (atteso vero)
-CTLSPEC AG (core.stato = guasto -> !percorso_comando)
+CTLSPEC AG (core.state = failed -> !command_path_ok)
 
 -- [PC3] broker (atteso vero)
-CTLSPEC AG (broker.stato = guasto -> !percorso_comando)
+CTLSPEC AG (broker.state = failed -> !command_path_ok)
 
 -- [PC4] device (atteso vero)
-CTLSPEC AG (device.stato = guasto -> !percorso_comando)
+CTLSPEC AG (device.state = failed -> !command_path_ok)
 
 -- [PC5] CommandAgent (atteso vero)
-CTLSPEC AG (command_agent.stato = guasto -> !percorso_comando)
+CTLSPEC AG (command_agent.state = failed -> !command_path_ok)
 
--- [PC6] gateway (atteso vero)
-CTLSPEC AG (gateway.stato = guasto -> !percorso_comando)
+-- [PC6] interfaccia KNX/IP (atteso vero)
+CTLSPEC AG (knx_ip_interface.state = failed -> !command_path_ok)
 
 -- [PC7] Provisioner
 --       (atteso falso: non e' un punto critico per un CommandAgent gia' operativo;
 --        lo diventa durante la ripresa, vedi [R3])
-CTLSPEC AG (provisioner.stato = guasto -> !percorso_comando)
+CTLSPEC AG (provisioner.state = failed -> !command_path_ok)
 
 -- [PC8] KNX listener
 --       (atteso falso: non e' un punto critico per il comando; la luce cambia,
 --        ma il pannello non lo vede, vedi [AL1])
-CTLSPEC AG (knx_listener.stato = guasto -> !percorso_comando)
+CTLSPEC AG (knx_listener.state = failed -> !command_path_ok)
 
 -- [PC9] Redis
---       (atteso falso)
-CTLSPEC AG (redis.stato = guasto -> !percorso_comando)
+--       (atteso falso: serve solo al percorso di ritorno)
+CTLSPEC AG (redis.state = failed -> !command_path_ok)
+
+-- [PC10] License Manager (prima LI2)
+--       (atteso falso: la luce non usa moduli con licenza; il License Manager serve solo
+--        ad aggiornare la copia locale delle licenze nel Core)
+CTLSPEC AG (license_manager.state = failed -> !command_path_ok)
 
 
 --======= ALLINEAMENTO FRA LUCE E PANNELLO =======--
 
--- [AL1] allineamento: il pannello mostra sempre lo stato vero della luce
+-- [AL1] allineamento: il pannello mostra sempre lo stato vero della luce - safety
 --       (atteso falso: se la luce cambia mentre il percorso di ritorno non e' disponibile,
 --        l'evento e' perso)
-CTLSPEC AG allineato
+CTLSPEC AG panel_in_sync
 
 -- [AL2] conservazione: se il pannello e' allineato e il percorso di ritorno e' disponibile,
---       al passo dopo e' ancora allineato (atteso vero: il disallineamento nasce solo
---       da un evento perso)
-CTLSPEC AG ((allineato & evento_consegnato) -> AX allineato)
+--       al passo dopo e' ancora allineato - safety (atteso vero: il disallineamento nasce
+--       solo da un evento perso; vale per H5, cambiera' con la perdita al ritorno)
+CTLSPEC AG ((panel_in_sync & event_delivered) -> AX panel_in_sync)
 
 -- [AL3] comando eseguito ma non visto: un comando accende la luce e il pannello
---       continua a mostrarla spenta (atteso vero)
-CTLSPEC EF (comando = accendi & comando_consegnato & !luce_impianto & !evento_consegnato)
+--       continua a mostrarla spenta - raggiungibilita' (atteso vero)
+CTLSPEC EF (command = turn_on & command_delivered & !light_actual & !event_delivered)
 
 -- [AL4] disallineamento permanente: il pannello puo' restare disallineato per sempre,
---       anche con entrambi i percorsi di nuovo disponibili
---       (atteso vero: un evento perso non viene recuperato finche' la luce non cambia di nuovo)
-CTLSPEC EF EG (!allineato & percorso_comando & evento_consegnato)
+--       anche con entrambi i percorsi di nuovo disponibili - stallo
+--       (atteso vero: un evento perso non viene recuperato finche' la luce non cambia
+--        di nuovo, H6)
+CTLSPEC EF EG (!panel_in_sync & command_path_ok & event_delivered)
 
 -- [AL5] riallineamento: quando il pannello e' disallineato, prima o poi torna allineato
---       (atteso falso: conseguenza di [AL4])
-CTLSPEC AG (!allineato -> AF allineato)
+--       - liveness (atteso falso: conseguenza di [AL4])
+CTLSPEC AG (!panel_in_sync -> AF panel_in_sync)
 
 
 --======= RIPRESA =======--
+
 -- [R1] ripresa con stabilita': se prima o poi i componenti smettono di guastarsi,
 --      ogni guasto del broker e' seguito dal ritorno del CommandAgent a operativo
---      (atteso vero; LTL perche' l'ipotesi F G riguarda l'intero percorso)
-LTLSPEC (F G device.stato = funzionante & F G command_agent.stato = funzionante
-       & F G provisioner.stato = funzionante & F G core.stato = funzionante
-       & F G broker.stato = funzionante)
-        -> G (broker.stato = guasto -> F command_agent.fase = operativo)
+--      - liveness con fairness debole (atteso vero; LTL perche' l'ipotesi F G riguarda
+--      l'intero percorso)
+LTLSPEC (F G device.state = ok & F G command_agent.state = ok
+       & F G provisioner.state = ok & F G core.state = ok
+       & F G broker.state = ok)
+        -> G (broker.state = failed -> F command_agent.phase = running)
 
 -- [R2] riavvio del device: se il device si guasta, al passo dopo il CommandAgent
---      e' in provisioning (atteso vero)
-CTLSPEC AG (device.stato = guasto -> AX command_agent.fase = provisioning)
+--      e' in provisioning - safety (atteso vero)
+CTLSPEC AG (device.state = failed -> AX command_agent.phase = provisioning)
 
--- [R3] dipendenza nascosta dal Provisioner: con il broker funzionante, se il Provisioner
---      e' guasto il CommandAgent in provisioning non riesce a ripartire (atteso vero)
-CTLSPEC AG ((command_agent.fase = provisioning & broker.stato = funzionante
-            & provisioner.stato = guasto) -> AX command_agent.fase = provisioning)
+-- [R3] dipendenza nascosta dal Provisioner: con il broker ok, se il Provisioner
+--      e' guasto il CommandAgent in provisioning non riesce a ripartire - safety (atteso vero)
+CTLSPEC AG ((command_agent.phase = provisioning & broker.state = ok
+            & provisioner.state = failed) -> AX command_agent.phase = provisioning)
 
 
 --======= STALLO DEL COMMAND AGENT =======--
--- riavvio_remoto e secondo_canale sono FROZENVAR: le proprieta' di un solo scenario sono
--- scritte come implicazione sullo stato iniziale, perche' una CTLSPEC deve valere in tutti
--- gli stati iniziali
--- senza il secondo canale il CommandAgent e' l'unico agent a bordo che riceve comandi dal cloud:
--- se si blocca, non si puo' piu' comandare la luce ne' riavviare un agent da remoto
+-- remote_restart e second_restart_channel sono FROZENVAR: le proprieta' di un solo scenario
+-- sono scritte come implicazione sullo stato iniziale, perche' una CTLSPEC deve valere in
+-- tutti gli stati iniziali
+-- senza il secondo canale il CommandAgent e' l'unico agent a bordo che riceve comandi dal
+-- cloud: se si blocca, non si puo' piu' comandare la luce ne' riavviare un agent da remoto (H9)
 
--- [SA1] stallo definitivo: una volta che il CommandAgent si blocca, nessun comando arriva
---       piu' alla luce, per sempre (atteso vero, anche con il riavvio da remoto; con il secondo canale vedi [SC1])
-CTLSPEC !secondo_canale -> AG (command_agent.stato = guasto -> AG !percorso_comando)
+-- [SA1] stallo definitivo: senza il secondo canale, una volta che il CommandAgent si blocca
+--       nessun comando arriva piu' alla luce, per sempre - safety
+--       (atteso vero, anche con il riavvio da remoto; con il secondo canale vedi [SC1])
+CTLSPEC !second_restart_channel -> AG (command_agent.state = failed -> AG !command_path_ok)
 
--- [SA2] il CommandAgent non riparte: senza il secondo canale, una volta bloccato resta bloccato
---       (atteso vero: il riavvio da remoto passa dal CommandAgent stesso)
-CTLSPEC !secondo_canale -> AG (command_agent.stato = guasto -> AG command_agent.stato = guasto)
+-- [SA2] il CommandAgent non riparte: senza il secondo canale, una volta bloccato resta
+--       bloccato - safety (atteso vero: il riavvio da remoto passa dal CommandAgent stesso)
+CTLSPEC !second_restart_channel -> AG (command_agent.state = failed -> AG command_agent.state = failed)
 
 -- [SA3] il riavvio da remoto serve agli altri agent: con il CommandAgent pronto,
---       un KNX listener bloccato puo' tornare pronto (atteso vero)
-CTLSPEC riavvio_remoto -> EF (knx_listener.stato = guasto & command_agent.pronto & EF knx_listener.pronto)
+--       un KNX listener bloccato puo' tornare pronto - raggiungibilita' (atteso vero)
+CTLSPEC remote_restart -> EF (knx_listener.state = failed & command_agent.ready & EF knx_listener.ready)
 
--- [SA4] senza riavvio da remoto, un KNX listener bloccato resta bloccato (atteso vero)
-CTLSPEC !riavvio_remoto -> AG (knx_listener.stato = guasto -> AG knx_listener.stato = guasto)
+-- [SA4] senza riavvio da remoto, un KNX listener bloccato resta bloccato
+--       - safety (atteso vero)
+CTLSPEC !remote_restart -> AG (knx_listener.state = failed -> AG knx_listener.state = failed)
 
 -- [SA5] stallo doppio: se sono bloccati sia il CommandAgent sia il KNX listener,
---       nemmeno il riavvio da remoto fa ripartire il listener (atteso vero; con il secondo canale vedi [SC3])
-CTLSPEC !secondo_canale -> AG ((command_agent.stato = guasto & knx_listener.stato = guasto) -> AG knx_listener.stato = guasto)
+--       nemmeno il riavvio da remoto fa ripartire il listener - safety
+--       (atteso vero; con il secondo canale vedi [SC3])
+CTLSPEC !second_restart_channel
+        -> AG ((command_agent.state = failed & knx_listener.state = failed) -> AG knx_listener.state = failed)
 
 -- [SA6] stallo non visibile: con il CommandAgent bloccato il percorso di ritorno puo'
---       funzionare; il pannello continua ad aggiornarsi come se tutto andasse bene (atteso vero)
-CTLSPEC EF (command_agent.stato = guasto & evento_consegnato)
+--       funzionare; il pannello continua ad aggiornarsi come se tutto andasse bene
+--       - raggiungibilita' (atteso vero)
+CTLSPEC EF (command_agent.state = failed & event_delivered)
 
 -- [SA7] l'interruttore resta: con il CommandAgent bloccato, l'interruttore fisico
---       accende comunque la luce (atteso vero)
-CTLSPEC AG ((command_agent.stato = guasto & interruttore & !luce_impianto) -> AX luce_impianto)
+--       accende comunque la luce - safety (atteso vero)
+CTLSPEC AG ((command_agent.state = failed & wall_switch & !light_actual) -> AX light_actual)
 
--- [SA8] recuperabilita': da qualunque situazione il percorso del comando puo' tornare disponibile
+-- [SA8] da qualunque situazione il percorso del comando puo' tornare disponibile
+--       - raggiungibilita' estesa
 --       (atteso falso: conseguenza di [SA1]; resta falsa anche con il secondo canale,
 --        per lo stallo doppio di [SC4])
-CTLSPEC AG EF percorso_comando
+CTLSPEC AG EF command_path_ok
+
 
 --======= PRIMO PROVISIONING =======--
+-- nota (H14): all'avvio tutti i componenti sono ok, quindi l'utente MQTT viene creato
+-- sempre al primo passo e mqtt_user = absent vale solo nello stato iniziale. Le proprieta'
+-- AG con l'ipotesi mqtt_user = absent sono quindi vere anche perche' l'ipotesi vale in un
+-- solo stato (trappola dello stato iniziale, vedi [PP7])
 
--- [PP1] il primo provisioning puo' avvenire, e l'utente viene creato
--- (atteso vero)
-CTLSPEC EF primo_provisioning
+-- [PP1] il primo provisioning puo' avvenire - raggiungibilita'
+--       (atteso vero: vale gia' nello stato iniziale)
+CTLSPEC EF first_provisioning
 
--- [PP2] verifica che l'utente venga creato
--- (atteso vero)
-CTLSPEC EF utente_mqtt = presente
+-- [PP2] l'utente MQTT puo' essere creato - raggiungibilita' (atteso vero)
+CTLSPEC EF mqtt_user = present
 
--- [PP3] con il broker guasto il primo provisioning non puo' avvenire
--- (atteso vero)
-CTLSPEC AG(broker.stato = guasto -> !primo_provisioning)
+-- [PP3] con il broker guasto il primo provisioning non puo' avvenire - safety (atteso vero)
+CTLSPEC AG (broker.state = failed -> !first_provisioning)
 
--- [PP4] se il broker e' guasto non e' possibile assegnare le credenziali mqtt
--- (atteso vero)
-CTLSPEC AG ((utente_mqtt = assente & broker.stato = guasto) -> AX utente_mqtt = assente)
+-- [PP4] con il broker guasto l'utente MQTT non puo' essere creato - safety (atteso vero)
+CTLSPEC AG ((mqtt_user = absent & broker.state = failed) -> AX mqtt_user = absent)
 
--- [PP5] se il broker e' guasto e non vi sono credenziali mqtt al passo successivo si rimane in provisioning
--- (attesp vero)
-CTLSPEC AG ((utente_mqtt = assente & broker.stato = guasto
-             & command_agent.fase = provisioning) -> AX command_agent.fase = provisioning)
+-- [PP5] con il broker guasto e senza utente MQTT, al passo dopo il CommandAgent resta
+--       in provisioning - safety (atteso vero)
+CTLSPEC AG ((mqtt_user = absent & broker.state = failed
+             & command_agent.phase = provisioning) -> AX command_agent.phase = provisioning)
 
--- [PP6] senza utente non e' possibile accendere la luce 
--- (atteso vero: per essere pronto l'agent deve aver superato il provisioning)
-CTLSPEC AG (utente_mqtt = assente -> !percorso_comando)
+-- [PP6] senza utente MQTT non e' possibile accendere la luce - safety
+--       (atteso vero: per essere pronto l'agent deve aver superato il provisioning)
+CTLSPEC AG (mqtt_user = absent -> !command_path_ok)
 
--- [PP7] prima o poi l'utente viene creato
--- (atteso vero)
-CTLSPEC AG (utente_mqtt = assente -> AF utente_mqtt = presente)
-
-
+-- [PP7] prima o poi l'utente viene creato - liveness
+--       (atteso vero, ma solo per la trappola dello stato iniziale: l'utente viene creato
+--        gia' al primo passo; con lo stato iniziale libero (var_init.smv) diventa falsa)
+CTLSPEC AG (mqtt_user = absent -> AF mqtt_user = present)
 
 
 --======= STATO ONLINE =======--
 
--- [ON1] il device puo' risultare online
--- (atteso vero)
-CTLSPEC EF device_online 
+-- [ON1] il device puo' risultare online - raggiungibilita' (atteso vero)
+CTLSPEC EF device_online
 
+-- [ON2] il device puo' risultare online con il CommandAgent guasto - raggiungibilita'
+--       (atteso vero: lo stato online dipende dallo StateTelemetryAgent, non dal CommandAgent)
+CTLSPEC EF (device_online & command_agent.state = failed)
 
--- [ON2] il device puo' risultare online con il CommandAgent guasto
--- (atteso vero: senza il secondo canale il CommandAgent bloccato non riparte; con il
---  secondo canale resta vera solo se il CommandAgent si blocca di nuovo dopo ogni riavvio)
-CTLSPEC EF (device_online & command_agent.stato = guasto)
+-- [ON3] se il device e' online, i comandi arrivano - safety
+--       (atteso falso: online e comandi passano da agent e percorsi diversi)
+CTLSPEC AG (device_online -> command_path_ok)
 
--- [ON3] se il device e' online, i comandi arrivano
--- (atteso falso: online e comandi passano da due agent e due connessioni separate)
-CTLSPEC AG (device_online -> percorso_comando)
-
--- [ON4] stallo: il device puo' restare online per sempre senza ricevere comandi
--- (atteso vero: il CommandAgent guasto non puo' essere riavviato da remoto)
-CTLSPEC EF EG (device_online & !percorso_comando)
-
+-- [ON4] il device puo' restare online per sempre senza ricevere comandi - stallo
+--       (atteso vero: senza il secondo canale il CommandAgent bloccato non riparte; con il
+--        secondo canale resta vera perche' il CommandAgent puo' bloccarsi di nuovo dopo
+--        ogni riavvio)
+CTLSPEC EF EG (device_online & !command_path_ok)
 
 
 --======= SECONDO CANALE DI RIAVVIO =======--
--- contromisura implementata: anche lo StateTelemetryAgent riceve i comandi di riavvio
+-- contromisura: anche lo StateTelemetryAgent riceve i comandi di riavvio
 -- (solo quelli: i comandi della luce passano sempre dal CommandAgent)
 
--- [SC1] con il secondo canale, un CommandAgent bloccato puo' tornare pronto (atteso vero)
-CTLSPEC (secondo_canale & riavvio_remoto) -> EF (command_agent.stato = guasto & EF command_agent.pronto)
+-- [SC1] con il secondo canale, un CommandAgent bloccato puo' tornare pronto
+--       - raggiungibilita' (atteso vero)
+CTLSPEC (second_restart_channel & remote_restart)
+        -> EF (command_agent.state = failed & EF command_agent.ready)
 
--- [SC2] puo' farlo sempre, finche' lo StateTelemetryAgent non e' bloccato (atteso vero)
-CTLSPEC (secondo_canale & riavvio_remoto)
-        -> AG ((command_agent.stato = guasto & stt_agent.stato != guasto) -> EF command_agent.pronto)
+-- [SC2] puo' farlo sempre, finche' lo StateTelemetryAgent non e' bloccato
+--       - raggiungibilita' estesa condizionata (atteso vero)
+CTLSPEC (second_restart_channel & remote_restart)
+        -> AG ((command_agent.state = failed & state_telemetry_agent.state != failed) -> EF command_agent.ready)
 
 -- [SC3] il KNX listener si riprende anche con il CommandAgent bloccato
---       (atteso vero; senza il secondo canale vedi [SA5])
-CTLSPEC (secondo_canale & riavvio_remoto)
-        -> EF (command_agent.stato = guasto & knx_listener.stato = guasto & EF knx_listener.pronto)
+--       - raggiungibilita' (atteso vero; senza il secondo canale vedi [SA5])
+CTLSPEC (second_restart_channel & remote_restart)
+        -> EF (command_agent.state = failed & knx_listener.state = failed & EF knx_listener.ready)
 
 -- [SC4] stallo doppio: se si bloccano entrambi gli agent che ricevono i riavvii,
---       restano bloccati per sempre (atteso vero: serve un intervento sul posto)
-CTLSPEC AG ((command_agent.stato = guasto & stt_agent.stato = guasto)
-            -> AG (command_agent.stato = guasto & stt_agent.stato = guasto))
+--       restano bloccati per sempre - safety (atteso vero: serve un intervento sul posto, H9)
+CTLSPEC AG ((command_agent.state = failed & state_telemetry_agent.state = failed)
+            -> AG (command_agent.state = failed & state_telemetry_agent.state = failed))
 
--- [SC5] recuperabilita' con il secondo canale: il percorso del comando puo' sempre
---       tornare disponibile? (atteso falso: lo stallo doppio di [SC4])
-CTLSPEC (secondo_canale & riavvio_remoto) -> AG EF percorso_comando
+-- [SC5] con il secondo canale il percorso del comando puo' sempre tornare disponibile
+--       - raggiungibilita' estesa (atteso falso: lo stallo doppio di [SC4])
+CTLSPEC (second_restart_channel & remote_restart) -> AG EF command_path_ok
 
 
 --======= LICENZE =======--
--- scadenza_copia e' una FROZENVAR: FALSE = la copia locale non scade,
--- TRUE = la copia scade se non viene aggiornata
--- licenza_attiva = stato vero della licenza; copia_licenza = quello che vede il Core
+-- license_cache_expiry e' una FROZENVAR: FALSE = oggi la copia locale non scade,
+-- TRUE = in futuro la copia scadra' se non viene rinnovata
+-- license_active = stato vero della licenza; license_cache = quello che vede il Core
+-- [LI2] e' diventata [PC10]
 
 -- [LI1] correttezza del modello: un comando al modulo con licenza puo' arrivare
---       (atteso vero)
-CTLSPEC EF comando_modulo_consegnato
+--       - raggiungibilita' (atteso vero)
+CTLSPEC EF module_command_delivered
 
--- [LI2] la luce dipende dal License Manager
---       (atteso falso: il modulo KNX non ha licenza, ma la luce 
---       funziona comunque; il License Manager guasto non blocca il modulo)
-CTLSPEC AG (license_mgr.stato = guasto -> !percorso_comando)
-
--- [LI3] un License Manager guasto non blocca il modulo se la licenza e' tenuta in locale ela copia resta valida
---       (atteso vero)
-CTLSPEC !scadenza_copia -> AG ((license_mgr.stato = guasto & copia_licenza = valida)
-                               -> AX copia_licenza = valida)
+-- [LI3] senza scadenza, un License Manager guasto non blocca il modulo: la copia
+--       locale resta valida - safety (atteso vero)
+CTLSPEC !license_cache_expiry -> AG ((license_manager.state = failed & license_cache = valid)
+                                     -> AX license_cache = valid)
 
 -- [LI4] con la scadenza, License Manager guasto e copia scaduta bloccano il modulo
---       anche con il percorso del comando disponibile (atteso vero)
-CTLSPEC scadenza_copia -> EF (license_mgr.stato = guasto & comando_modulo & percorso_comando
-                              & !comando_modulo_consegnato)
+--       anche con il percorso del comando disponibile - raggiungibilita' (atteso vero)
+CTLSPEC license_cache_expiry -> EF (license_manager.state = failed & module_command & command_path_ok
+                                    & !module_command_delivered)
 
--- [LI5] al ritorno del License Manager una licenza pagata torna valida (atteso vero)
-CTLSPEC AG ((licenza_attiva & license_mgr.stato = funzionante & core.stato != guasto)
-            -> AX copia_licenza = valida)
+-- [LI5] al ritorno del License Manager una licenza pagata torna valida - safety (atteso vero)
+CTLSPEC AG ((license_active & license_manager.state = ok & core.state != failed)
+            -> AX license_cache = valid)
 
 
 -- revoca della licenza
 
 -- [LI6] la revoca ha effetto subito, se il License Manager e' raggiungibile
---       (atteso vero)
-CTLSPEC AG ((!licenza_attiva & license_mgr.stato = funzionante & core.stato != guasto)
-            -> AX copia_licenza = scaduta)
+--       - safety (atteso vero)
+CTLSPEC AG ((!license_active & license_manager.state = ok & core.state != failed)
+            -> AX license_cache = expired)
 
--- [LI7] con il License Manager irraggiungibile, la revoca resta senza effetto
---       (atteso vero: la copia locale non scade)
-CTLSPEC !scadenza_copia -> AG ((!licenza_attiva & license_mgr.stato = guasto & copia_licenza = valida)
-                               -> AX copia_licenza = valida)
+-- [LI7] senza scadenza e con il License Manager irraggiungibile, la revoca resta senza
+--       effetto - safety (atteso vero: la copia locale non scade)
+CTLSPEC !license_cache_expiry -> AG ((!license_active & license_manager.state = failed & license_cache = valid)
+                                     -> AX license_cache = valid)
 
--- [LI8] un modulo con la licenza revocata puo' ancora essere usato
---       (atteso vero)
-CTLSPEC !scadenza_copia -> EF (!licenza_attiva & license_mgr.stato = guasto & comando_modulo_consegnato)
+-- [LI8] senza scadenza, un modulo con la licenza revocata puo' ancora essere usato
+--       - raggiungibilita' (atteso vero)
+CTLSPEC !license_cache_expiry -> EF (!license_active & license_manager.state = failed & module_command_delivered)
 
 -- [LI9] con la scadenza, la revoca puo' avere effetto anche senza License Manager
---       (atteso vero: la copia scade)
-CTLSPEC scadenza_copia -> AG ((!licenza_attiva & license_mgr.stato = guasto & copia_licenza = valida)
-                              -> EX copia_licenza = scaduta)
+--       - raggiungibilita' al passo dopo (atteso vero: la copia scade)
+CTLSPEC license_cache_expiry -> AG ((!license_active & license_manager.state = failed & license_cache = valid)
+                                    -> EX license_cache = expired)
 
 
--- License Manager compromesso:
+-- License Manager compromesso (H1)
 
--- [LI10] puo' disattivare un modulo regolarmente pagato (atteso vero)
-CTLSPEC EF (licenza_attiva & license_mgr.stato = compromesso & copia_licenza = valida
-            & EX copia_licenza = scaduta)
+-- [LI10] puo' disattivare un modulo regolarmente pagato - raggiungibilita' (atteso vero)
+CTLSPEC EF (license_active & license_manager.state = compromised & license_cache = valid
+            & EX license_cache = expired)
 
--- [LI11] puo' riattivare una licenza revocata (atteso vero)
-CTLSPEC EF (!licenza_attiva & license_mgr.stato = compromesso & copia_licenza = scaduta
-            & EX copia_licenza = valida)
-
+-- [LI11] puo' riattivare una licenza revocata - raggiungibilita' (atteso vero)
+CTLSPEC EF (!license_active & license_manager.state = compromised & license_cache = expired
+            & EX license_cache = valid)
