@@ -1,11 +1,31 @@
--- Modello base della piattaforma IoT per la building automation: accensione di una luce
--- Tesi di laurea triennale - Daniele Tontini
--- Il focus e' un'unica azione, seguita lungo tutta la piattaforma: l'utente accende o spegne
--- una luce dal pannello, e il pannello mostra lo stato della luce.
--- Terzo modello del percorso (01_critical_points.smv -> 02_agent_cycles.smv -> 03_platform.smv):
--- unisce i punti critici (01) e il ciclo di riconnessione degli agent del device (02).
--- Identificatori in inglese, commenti in italiano.
+--------------------------------------------------------------------------------
+-- 03_platform.smv
+-- Modello formale della piattaforma IoT per la building automation
 --
+-- Tesi di laurea triennale in Informatica - Scienza e Tecnologia
+-- Universita' degli Studi di Urbino Carlo Bo
+-- Autore: Daniele Tontini           Relatore: Prof. Alessandro Aldini
+-- Strumento: NuSMV 2.6.0
+--
+-- Oggetto:
+--   il modello segue un'unica funzione lungo l'intera piattaforma: il comando di una
+--   luce inviato dal pannello web e il ritorno del suo stato al pannello. Su questa
+--   funzione si verificano la robustezza ai guasti dei componenti, la ripresa dopo
+--   un guasto, il primo provisioning, lo stato online del dispositivo e la gestione
+--   delle licenze.
+--
+-- Contesto:
+--   e' il terzo modello di una serie costruita per gradi, in cui ogni modello e'
+--   verificato prima di essere integrato nel successivo:
+--     01_critical_points.smv  punti critici dei singoli componenti
+--     02_agent_cycles.smv     ciclo di vita degli agent del dispositivo
+--     03_platform.smv         integrazione dei due modelli precedenti
+--
+-- Convenzioni:
+--   identificatori in inglese, commenti in italiano; le ipotesi sono numerate
+--   (H1, H2, ...) e citate nei commenti delle proprieta'.
+--------------------------------------------------------------------------------
+
 -- Componenti:
 --   panel                 = pannello web nel browser: invia i comandi e mostra lo stato della luce
 --   core                  = Core (applicazione Laravel con il suo database)
@@ -85,12 +105,15 @@
 --   funzione F4 di 01_critical_points.smv); l'aggiornamento in tempo reale tramite Reverb
 --   (funzione F5) non e' modellato
 --
--- Le proprieta' sono numerate per categoria:
---   C  = controllo del modello          CM = comando
---   PC = punti critici del comando      AL = allineamento fra luce e pannello
---   R  = ripresa                        SA = stallo del CommandAgent
---   PP = primo provisioning             ON = stato online
---   SC = secondo canale di riavvio      LI = licenze
+-- Le proprieta' sono raggruppate in due parti:
+--   C  = controllo del modello: verifiche di non vacuita' (raggiungibilita') e proprieta'
+--        vere per costruzione, che confermano che il modello si comporta come scritto
+--   risultati, numerati per categoria:
+--     CM = comando                        AL = allineamento fra luce e pannello
+--     R  = ripresa                        SA = stallo del CommandAgent
+--     PP = primo provisioning             ON = stato online
+--     SC = secondo canale di riavvio      LI = licenze
+-- I punti critici dei singoli componenti sono nella matrice di 01_critical_points.smv.
 -- Per ognuna sono indicati cosa verifica, lo schema (raggiungibilita', safety, liveness,
 -- raggiungibilita' estesa, stallo) e il risultato atteso.
 
@@ -376,6 +399,8 @@ JUSTICE state_telemetry_agent.state != failed | !restart_reachable
 
 --======= CONTROLLO DEL MODELLO =======--
 
+-- non vacuita': gli stati su cui si basano le proprieta' sono raggiungibili
+
 -- [C1] la luce puo' accendersi con un comando dal pannello
 --      - raggiungibilita' (atteso vero)
 CTLSPEC EF (command = turn_on & command_delivered)
@@ -388,90 +413,64 @@ CTLSPEC EF (light_actual & light_shown)
 --      - raggiungibilita' (atteso vero)
 CTLSPEC EF (command_agent.ready & knx_listener.ready)
 
+-- [C4] un comando al modulo con licenza puo' arrivare
+--      - raggiungibilita' (atteso vero)
+CTLSPEC EF module_command_delivered
+
+-- vere per costruzione: ripetono le righe dei case, per confermare che il modello
+-- fa quello che si intendeva
+
+-- [C5] accensione: se il comando turn_on viene consegnato, al passo dopo la luce e' accesa
+--      - safety (atteso vero)
+CTLSPEC AG ((command = turn_on & command_delivered) -> AX light_actual)
+
+-- [C6] spegnimento: se il comando turn_off viene consegnato, al passo dopo la luce e' spenta
+--      - safety (atteso vero)
+CTLSPEC AG ((command = turn_off & command_delivered) -> AX !light_actual)
+
+-- [C7] nessuna accensione spontanea: senza comando consegnato e senza interruttore,
+--      la luce spenta resta spenta - safety (atteso vero)
+CTLSPEC AG ((!light_actual & !command_delivered & !wall_switch) -> AX !light_actual)
+
+-- [C8] nessuno spegnimento spontaneo: senza comando consegnato e senza interruttore,
+--      la luce accesa resta accesa - safety (atteso vero)
+CTLSPEC AG ((light_actual & !command_delivered & !wall_switch) -> AX light_actual)
+
+-- [C9] interruttore indipendente dal cloud: senza un comando consegnato, l'interruttore
+--      accende la luce qualunque componente sia guasto - safety
+--      (atteso vero: l'interruttore agisce sul bus KNX, H7)
+CTLSPEC AG ((wall_switch & !command_delivered & !light_actual) -> AX light_actual)
+
+-- [C10] riavvio del device: se il device si guasta, al passo dopo il CommandAgent
+--       e' in provisioning - safety (atteso vero)
+CTLSPEC AG (device.state = failed -> AX command_agent.phase = provisioning)
+
+-- [C11] con il License Manager raggiungibile, una licenza pagata e' valida al passo dopo
+--       - safety (atteso vero)
+CTLSPEC AG ((license_active & license_manager.state = ok & core.state != failed)
+            -> AX license_cache = valid)
+
+-- [C12] con il License Manager raggiungibile, la revoca ha effetto al passo dopo
+--       - safety (atteso vero)
+CTLSPEC AG ((!license_active & license_manager.state = ok & core.state != failed)
+            -> AX license_cache = expired)
+
 
 --======= COMANDO =======--
 
--- [CM1] accensione: se il comando turn_on viene consegnato, al passo dopo la luce e' accesa
---       - safety (atteso vero)
-CTLSPEC AG ((command = turn_on & command_delivered) -> AX light_actual)
-
--- [CM2] spegnimento: se il comando turn_off viene consegnato, al passo dopo la luce e' spenta
---       - safety (atteso vero)
-CTLSPEC AG ((command = turn_off & command_delivered) -> AX !light_actual)
-
--- [CM3] nessuna accensione spontanea: senza comando consegnato e senza interruttore,
---       la luce spenta resta spenta - safety (atteso vero)
-CTLSPEC AG ((!light_actual & !command_delivered & !wall_switch) -> AX !light_actual)
-
--- [CM4] nessuno spegnimento spontaneo: senza comando consegnato e senza interruttore,
---       la luce accesa resta accesa - safety (atteso vero)
-CTLSPEC AG ((light_actual & !command_delivered & !wall_switch) -> AX light_actual)
-
--- [CM5] comando non consegnato: un comando premuto con il pannello ok puo' non arrivare,
---       per qualunque causa (un componente del percorso guasto oppure la perdita)
---       - raggiungibilita' (atteso vero: nessuno ritenta, H4)
-CTLSPEC EF (command = turn_on & panel.state = ok & !command_delivered)
-
--- [CM6] interruttore senza cloud: con il broker guasto l'interruttore accende comunque la luce
---       - safety (atteso vero: l'interruttore agisce sul bus KNX, H7)
-CTLSPEC AG ((broker.state = failed & wall_switch & !light_actual) -> AX light_actual)
-
--- [CM7] perdita senza guasti: con il percorso del comando disponibile, la luce si accende
+-- [CM1] perdita senza guasti: con il percorso del comando disponibile, la luce si accende
 --       al passo dopo - safety
 --       (atteso falso: il comando si puo' perdere anche con tutti i componenti ok, H5)
 CTLSPEC AG ((command = turn_on & command_path_ok & !light_actual) -> AX light_actual)
 
--- [CM8] perdita visibile: se il comando si perde, il pannello resta coerente con la luce
+-- [CM2] la perdita puo' avvenire con il percorso disponibile e il pannello allineato
+--       - raggiungibilita' (atteso vero, H5)
+CTLSPEC EF (command = turn_on & command_path_ok & command_lost & !light_actual & panel_in_sync)
+
+-- [CM3] perdita visibile: se il comando si perde, il pannello resta coerente con la luce
 --       - safety (atteso vero: la luce non cambia e il pannello continua a mostrarla com'e')
 CTLSPEC AG ((command != none & command_path_ok & command_lost & !wall_switch & panel_in_sync)
             -> AX panel_in_sync)
-
--- [CM9] perdita senza guasti: a differenza di [CM5], la causa e' solo la perdita, con il
---       percorso disponibile e il pannello allineato - raggiungibilita' (atteso vero, H5)
-CTLSPEC EF (command = turn_on & command_path_ok & command_lost & !light_actual & panel_in_sync)
-
-
---======= PUNTI CRITICI DEL COMANDO =======--
--- tutte safety; vero = il componente e' un punto critico: se si guasta, nessun comando
--- arriva alla luce; falso = non lo e': il controesempio mostra il componente guasto
--- e il percorso disponibile
-
--- [PC1] pannello (atteso vero)
-CTLSPEC AG (panel.state = failed -> !command_path_ok)
-
--- [PC2] Core (atteso vero)
-CTLSPEC AG (core.state = failed -> !command_path_ok)
-
--- [PC3] broker (atteso vero)
-CTLSPEC AG (broker.state = failed -> !command_path_ok)
-
--- [PC4] device (atteso vero)
-CTLSPEC AG (device.state = failed -> !command_path_ok)
-
--- [PC5] CommandAgent (atteso vero)
-CTLSPEC AG (command_agent.state = failed -> !command_path_ok)
-
--- [PC6] interfaccia KNX/IP (atteso vero)
-CTLSPEC AG (knx_ip_interface.state = failed -> !command_path_ok)
-
--- [PC7] Provisioner
---       (atteso falso: non e' un punto critico per un CommandAgent gia' operativo;
---        lo diventa durante la ripresa, vedi [R3])
-CTLSPEC AG (provisioner.state = failed -> !command_path_ok)
-
--- [PC8] KNX listener
---       (atteso falso: non e' un punto critico per il comando; la luce cambia,
---        ma il pannello non lo vede, vedi [AL1])
-CTLSPEC AG (knx_listener.state = failed -> !command_path_ok)
-
--- [PC9] Redis
---       (atteso falso: serve solo al percorso di ritorno)
-CTLSPEC AG (redis.state = failed -> !command_path_ok)
-
--- [PC10] License Manager (prima LI2)
---       (atteso falso: la luce non usa moduli con licenza; il License Manager serve solo
---        ad aggiornare la copia locale delle licenze nel Core)
-CTLSPEC AG (license_manager.state = failed -> !command_path_ok)
 
 
 --======= ALLINEAMENTO FRA LUCE E PANNELLO =======--
@@ -512,9 +511,11 @@ LTLSPEC (F G device.state = ok & F G command_agent.state = ok
        & F G broker.state = ok)
         -> G (broker.state = failed -> F command_agent.phase = running)
 
--- [R2] riavvio del device: se il device si guasta, al passo dopo il CommandAgent
---      e' in provisioning - safety (atteso vero)
-CTLSPEC AG (device.state = failed -> AX command_agent.phase = provisioning)
+-- [R2] il Provisioner come punto critico: se si guasta, nessun comando arriva alla luce
+--      - safety (atteso falso: non lo e' per un CommandAgent gia' operativo, il controesempio
+--       mostra il Provisioner guasto con il percorso disponibile; lo diventa durante la
+--       ripresa, vedi [R3])
+CTLSPEC AG (provisioner.state = failed -> !command_path_ok)
 
 -- [R3] dipendenza nascosta dal Provisioner: con il broker ok, se il Provisioner
 --      e' guasto il CommandAgent in provisioning non riesce a ripartire - safety (atteso vero)
@@ -531,7 +532,8 @@ CTLSPEC AG ((command_agent.phase = provisioning & broker.state = ok
 
 -- [SA1] stallo definitivo: senza il secondo canale, una volta che il CommandAgent si blocca
 --       nessun comando arriva piu' alla luce, per sempre - safety
---       (atteso vero, anche con il riavvio da remoto; con il secondo canale vedi [SC1])
+--       (atteso vero, anche con il riavvio da remoto; segue da [SA2]; con il secondo
+--        canale vedi [SC1])
 CTLSPEC !second_restart_channel -> AG (command_agent.state = failed -> AG !command_path_ok)
 
 -- [SA2] il CommandAgent non riparte: senza il secondo canale, una volta bloccato resta
@@ -557,11 +559,7 @@ CTLSPEC !second_restart_channel
 --       - raggiungibilita' (atteso vero)
 CTLSPEC EF (command_agent.state = failed & event_delivered)
 
--- [SA7] l'interruttore resta: con il CommandAgent bloccato, l'interruttore fisico
---       accende comunque la luce - safety (atteso vero)
-CTLSPEC AG ((command_agent.state = failed & wall_switch & !light_actual) -> AX light_actual)
-
--- [SA8] da qualunque situazione il percorso del comando puo' tornare disponibile
+-- [SA7] da qualunque situazione il percorso del comando puo' tornare disponibile
 --       - raggiungibilita' estesa
 --       (atteso falso: conseguenza di [SA1]; resta falsa anche con il secondo canale,
 --        per lo stallo doppio di [SC4])
@@ -647,7 +645,8 @@ CTLSPEC AG ((command_agent.state = failed & state_telemetry_agent.state = failed
             -> AG (command_agent.state = failed & state_telemetry_agent.state = failed))
 
 -- [SC5] con il secondo canale il percorso del comando puo' sempre tornare disponibile
---       - raggiungibilita' estesa (atteso falso: lo stallo doppio di [SC4])
+--       - raggiungibilita' estesa (atteso falso: lo stallo doppio di [SC4]; il controesempio
+--        blocca CommandAgent e StateTelemetryAgent insieme)
 CTLSPEC (second_restart_channel & remote_restart) -> AG EF command_path_ok
 
 
@@ -655,44 +654,30 @@ CTLSPEC (second_restart_channel & remote_restart) -> AG EF command_path_ok
 -- license_cache_expiry e' una FROZENVAR: FALSE = oggi la copia locale non scade,
 -- TRUE = in futuro la copia scadra' se non viene rinnovata
 -- license_active = stato vero della licenza; license_cache = quello che vede il Core
--- [LI2] e' diventata [PC10]
 
--- [LI1] correttezza del modello: un comando al modulo con licenza puo' arrivare
---       - raggiungibilita' (atteso vero)
-CTLSPEC EF module_command_delivered
-
--- [LI3] senza scadenza, un License Manager guasto non blocca il modulo: la copia
+-- [LI1] senza scadenza, un License Manager guasto non blocca il modulo: la copia
 --       locale resta valida - safety (atteso vero)
 CTLSPEC !license_cache_expiry -> AG ((license_manager.state = failed & license_cache = valid)
                                      -> AX license_cache = valid)
 
--- [LI4] con la scadenza, License Manager guasto e copia scaduta bloccano il modulo
+-- [LI2] con la scadenza, License Manager guasto e copia scaduta bloccano il modulo
 --       anche con il percorso del comando disponibile - raggiungibilita' (atteso vero)
 CTLSPEC license_cache_expiry -> EF (license_manager.state = failed & module_command & command_path_ok
                                     & !module_command_delivered)
 
--- [LI5] al ritorno del License Manager una licenza pagata torna valida - safety (atteso vero)
-CTLSPEC AG ((license_active & license_manager.state = ok & core.state != failed)
-            -> AX license_cache = valid)
-
 
 -- revoca della licenza
 
--- [LI6] la revoca ha effetto subito, se il License Manager e' raggiungibile
---       - safety (atteso vero)
-CTLSPEC AG ((!license_active & license_manager.state = ok & core.state != failed)
-            -> AX license_cache = expired)
-
--- [LI7] senza scadenza e con il License Manager irraggiungibile, la revoca resta senza
---       effetto - safety (atteso vero: la copia locale non scade)
+-- [LI3] senza scadenza e con il License Manager irraggiungibile, la revoca resta senza
+--       effetto - safety (atteso vero: la copia locale non scade; caso particolare di [LI1])
 CTLSPEC !license_cache_expiry -> AG ((!license_active & license_manager.state = failed & license_cache = valid)
                                      -> AX license_cache = valid)
 
--- [LI8] senza scadenza, un modulo con la licenza revocata puo' ancora essere usato
+-- [LI4] senza scadenza, un modulo con la licenza revocata puo' ancora essere usato
 --       - raggiungibilita' (atteso vero)
 CTLSPEC !license_cache_expiry -> EF (!license_active & license_manager.state = failed & module_command_delivered)
 
--- [LI9] con la scadenza, la revoca puo' avere effetto anche senza License Manager
+-- [LI5] con la scadenza, la revoca puo' avere effetto anche senza License Manager
 --       - raggiungibilita' al passo dopo (atteso vero: la copia scade)
 CTLSPEC license_cache_expiry -> AG ((!license_active & license_manager.state = failed & license_cache = valid)
                                     -> EX license_cache = expired)
@@ -700,10 +685,10 @@ CTLSPEC license_cache_expiry -> AG ((!license_active & license_manager.state = f
 
 -- License Manager compromesso (H1)
 
--- [LI10] puo' disattivare un modulo regolarmente pagato - raggiungibilita' (atteso vero)
+-- [LI6] puo' disattivare un modulo regolarmente pagato - raggiungibilita' (atteso vero)
 CTLSPEC EF (license_active & license_manager.state = compromised & license_cache = valid
             & EX license_cache = expired)
 
--- [LI11] puo' riattivare una licenza revocata - raggiungibilita' (atteso vero)
+-- [LI7] puo' riattivare una licenza revocata - raggiungibilita' (atteso vero)
 CTLSPEC EF (!license_active & license_manager.state = compromised & license_cache = expired
             & EX license_cache = valid)
