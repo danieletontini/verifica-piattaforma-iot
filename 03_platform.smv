@@ -52,8 +52,9 @@
 --
 -- Ipotesi (citate nei commenti delle proprieta' come H1, H2, ...):
 --   H1  modello di guasto: failed = guasto silenzioso (il componente non risponde);
---       compromised = guasto bizantino, che per ora si comporta come ok ovunque
---       tranne nel License Manager
+--       compromised = guasto bizantino (il componente risponde in modo scorretto): sul
+--       percorso di ritorno puo' scrivere in Redis un valore falso, nel License Manager puo'
+--       riportare uno stato falso della licenza; negli altri casi si comporta come ok
 --   H2  al massimo due componenti non ok alla volta (INVAR)
 --   H3  ogni componente prima o poi torna ok (JUSTICE); un agent del device solo se
 --       un riavvio da remoto puo' raggiungerlo
@@ -104,6 +105,7 @@
 --     R  = ripresa                        SA = stallo del CommandAgent
 --     PP = primo provisioning             ON = stato online
 --     SC = secondo canale di riavvio      LI = licenze
+--     BZ = guasti bizantini
 -- I punti critici dei singoli componenti sono nella matrice di 01_critical_points.smv.
 -- Per ognuna sono indicati cosa verifica, lo schema (raggiungibilita', safety, liveness,
 -- raggiungibilita' estesa, stallo) e il risultato atteso.
@@ -286,6 +288,11 @@ device_online := state_telemetry_agent.ready & device.state != failed & broker.s
 -- vero quando il pannello mostra lo stato vero della luce
 panel_in_sync := light_shown = light_actual;
 
+-- vero quando un componente del percorso di ritorno e' compromesso (H1)
+return_path_compromised := knx_ip_interface.state = compromised | device.state = compromised
+                         | knx_listener.state = compromised | broker.state = compromised
+                         | event_agent.state = compromised | redis.state = compromised;
+
 -- vero quando in questo passo avviene il primo provisioning: l'utente non esiste ancora,
 -- almeno un agent chiede le credenziali, e Provisioner, Core e broker possono crearlo
 first_provisioning := mqtt_user = absent
@@ -318,6 +325,9 @@ next(light_actual) :=
 
 next(light_shown) :=
   case
+
+     -- VALORE FALSO (H1)
+     return_path_ok & return_path_compromised              : {TRUE, FALSE};       -- un componente compromesso sul ritorno puo' scrivere in Redis un valore qualsiasi
 
     -- CONFERMA DEL DEVICE (H6)
      next(light_actual) != light_actual & event_delivered  : next(light_actual);  -- la luce cambia e la conferma arriva in Redis
@@ -470,7 +480,7 @@ CTLSPEC EF (command = turn_on & command_path_ok & command_lost & !light_actual &
 
 -- [CM3] perdita visibile: se il comando si perde, il pannello resta coerente con la luce
 --       - safety (atteso vero: la luce non cambia e il pannello continua a mostrarla com'e')
-CTLSPEC AG ((command != none & command_path_ok & command_lost & !wall_switch & panel_in_sync)
+CTLSPEC AG ((command != none & command_path_ok & command_lost & !wall_switch & panel_in_sync & !return_path_compromised)
             -> AX panel_in_sync)
 
 
@@ -481,10 +491,10 @@ CTLSPEC AG ((command != none & command_path_ok & command_lost & !wall_switch & p
 --        oppure la conferma si perde, il pannello resta com'era)
 CTLSPEC AG panel_in_sync
 
--- [AL2] conservazione: se il pannello e' allineato e la conferma arriva, al passo dopo
+-- [AL2] conservazione: se il pannello e' allineato e la conferma arriva e non e' compromesso, al passo dopo
 --       e' ancora allineato - safety (atteso vero: il disallineamento nasce solo da una
 --       conferma che non arriva; con il solo percorso disponibile vedi [AL6])
-CTLSPEC AG ((panel_in_sync & event_delivered) -> AX panel_in_sync)
+CTLSPEC AG ((panel_in_sync & event_delivered & !return_path_compromised) -> AX panel_in_sync)
 
 -- [AL3] comando eseguito ma non visto: un comando accende la luce e il pannello
 --       continua a mostrarla spenta - raggiungibilita' (atteso vero)
@@ -703,3 +713,20 @@ CTLSPEC EF (license_active & license_manager.state = compromised & license_cache
 -- [LI7] puo' riattivare una licenza revocata - raggiungibilita' (atteso vero)
 CTLSPEC EF (!license_active & license_manager.state = compromised & license_cache = expired
             & EX license_cache = valid)
+
+
+--======= GUASTI BIZANTINI =======--
+-- un componente compromesso sul percorso di ritorno risponde, ma in modo scorretto (H1):
+-- puo' scrivere in Redis un valore falso
+
+-- [BZ1] disallineamento senza perdite: con entrambi i percorsi disponibili e nessun
+--       messaggio perso, il pannello resta allineato - safety
+--       (atteso falso: basta un componente compromesso sul ritorno)
+CTLSPEC AG ((panel_in_sync & command_path_ok & return_path_ok & !command_lost & !event_lost)
+            -> AX panel_in_sync)
+
+-- [BZ2] la stessa garanzia senza componenti compromessi sul ritorno - safety
+--       (atteso vero: senza perdite e senza guasti bizantini il pannello resta allineato;
+--        il disallineamento senza perdite nasce solo dai guasti bizantini)
+CTLSPEC AG ((panel_in_sync & command_path_ok & return_path_ok & !command_lost & !event_lost
+             & !return_path_compromised) -> AX panel_in_sync)
