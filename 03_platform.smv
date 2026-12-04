@@ -210,6 +210,7 @@ command        : {none, turn_on, turn_off};
 wall_switch    : boolean;   -- qualcuno preme l'interruttore fisico (H7)
 module_command : boolean;   -- in questo passo si usa un modulo con licenza (H12)
 command_lost   : boolean;   -- il comando si perde lungo l'andata anche con tutti i componenti ok (H5)
+event_lost     : boolean;   -- il device non manda la conferma all'EventAgent anche con tutti i componenti ok
 
 -- utente MQTT del device (creato dal Provisioner al primo provisioning)
 --   absent  = device registrato nel Core con il suo canale, ma senza credenziali MQTT
@@ -262,12 +263,20 @@ restart_reachable := remote_restart & panel.state != failed & core.state != fail
                    & broker.state != failed & device.state != failed
                    & (command_agent.ready | (second_restart_channel & state_telemetry_agent.ready));
 
--- vero quando un cambiamento della luce in questo passo arriva fino al pannello (H4, H5)
+-- vero quando tutti i componenti del percorso di ritorno sono disponibili (H4)
 -- percorso: bus KNX -> knx_ip_interface -> device (knx_listener) -> broker -> event_agent
---           -> redis -> core -> panel
-event_delivered := knx_ip_interface.state != failed & device.state != failed & knx_listener.ready
-                 & broker.state != failed & event_agent.state != failed & redis.state != failed
-                 & core.state != failed & panel.state != failed;
+--           -> redis (server Redis/Reverb)
+return_path_ok := knx_ip_interface.state != failed & device.state != failed & knx_listener.ready
+                & broker.state != failed & event_agent.state != failed & redis.state != failed;
+
+-- vero quando un cambiamento della luce in questo passo arriva fino al server Redis/Reverb
+-- (H5, H6): percorso disponibile e conferma del device non persa; da li' il pannello lo
+-- mostra, subito tramite Reverb o alla riapertura della pagina
+event_delivered := return_path_ok & !event_lost;
+
+-- vero quando l'utente puo' vedere lo stato della luce: pagina caricata dal Core
+-- (una pagina gia' aperta riceverebbe da Reverb anche con il Core guasto: semplificazione)
+panel_available := panel.state != failed & core.state != failed;
 
 -- il device risulta online: lo StateTelemetryAgent e' connesso al broker
 -- (e' l'unico agent con il Last Will: se la connessione cade, il broker pubblica "offline")
@@ -283,7 +292,6 @@ first_provisioning := mqtt_user = absent
                     & (command_agent.requesting_credentials | knx_listener.requesting_credentials
                        | state_telemetry_agent.requesting_credentials)
                     & provisioner.state != failed & core.state != failed & broker.state != failed;
-
 
 
 ASSIGN
@@ -378,8 +386,9 @@ JUSTICE redis.state = ok
 JUSTICE provisioner.state = ok
 JUSTICE license_manager.state = ok
 
--- H5: fairness dei messaggi, non tutti i comandi si perdono per sempre
+-- H5: fairness dei messaggi, non tutti i comandi e non tutte le conferme si perdono per sempre
 JUSTICE !command_lost
+JUSTICE !event_lost
 
 -- H3: fairness degli agent del device, se il riavvio da remoto resta possibile prima o poi arriva
 -- (per il CommandAgent solo con il secondo canale: senza, nessuno puo' farlo ripartire)
@@ -468,12 +477,12 @@ CTLSPEC AG ((command != none & command_path_ok & command_lost & !wall_switch & p
 
 -- [AL1] allineamento: il pannello mostra sempre lo stato vero della luce - safety
 --       (atteso falso: se la luce cambia mentre il percorso di ritorno non e' disponibile,
---        l'evento e' perso)
+--        oppure la conferma si perde, il pannello resta com'era)
 CTLSPEC AG panel_in_sync
 
--- [AL2] conservazione: se il pannello e' allineato e il percorso di ritorno e' disponibile,
---       al passo dopo e' ancora allineato - safety (atteso vero: il disallineamento nasce
---       solo da un evento perso; vale per H5, cambiera' con la perdita al ritorno)
+-- [AL2] conservazione: se il pannello e' allineato e la conferma arriva, al passo dopo
+--       e' ancora allineato - safety (atteso vero: il disallineamento nasce solo da una
+--       conferma che non arriva; con il solo percorso disponibile vedi [AL6])
 CTLSPEC AG ((panel_in_sync & event_delivered) -> AX panel_in_sync)
 
 -- [AL3] comando eseguito ma non visto: un comando accende la luce e il pannello
@@ -482,7 +491,7 @@ CTLSPEC EF (command = turn_on & command_delivered & !light_actual & !event_deliv
 
 -- [AL4] disallineamento permanente: il pannello puo' restare disallineato per sempre,
 --       anche con entrambi i percorsi di nuovo disponibili - stallo
---       (atteso vero: un evento perso non viene recuperato finche' la luce non cambia
+--       (atteso vero: una conferma persa non viene recuperata finche' la luce non cambia
 --        di nuovo, H6)
 CTLSPEC EF EG (!panel_in_sync & command_path_ok & event_delivered)
 
@@ -490,6 +499,15 @@ CTLSPEC EF EG (!panel_in_sync & command_path_ok & event_delivered)
 --       - liveness (atteso falso: conseguenza di [AL4])
 CTLSPEC AG (!panel_in_sync -> AF panel_in_sync)
 
+-- [AL6] perdita della conferma: con il percorso di ritorno disponibile il pannello resta
+--       allineato - safety
+--       (atteso falso: la conferma si puo' perdere anche con tutti i componenti ok, H5)
+CTLSPEC AG ((panel_in_sync & return_path_ok) -> AX panel_in_sync)
+
+-- [AL7] disallineamento silenzioso: il pannello e' disponibile e funziona, ma mostra
+--       un valore sbagliato - raggiungibilita'
+--       (atteso vero: nessuna segnalazione della conferma mancante, H6)
+CTLSPEC EF (panel_available & !panel_in_sync)
 
 --======= RIPRESA =======--
 
