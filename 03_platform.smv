@@ -12,9 +12,7 @@
 --   luce inviato dal pannello web e il ritorno del suo stato al pannello. Su questa
 --   funzione si verificano la robustezza ai guasti dei componenti, la ripresa dopo
 --   un guasto, il primo provisioning, lo stato online del dispositivo e la gestione
---   delle licenze.
---
-
+--   delle licenze
 --------------------------------------------------------------------------------
 
 -- Componenti:
@@ -28,20 +26,22 @@
 --                           con il Last Will); con il secondo canale riceve anche i riavvii
 --   knx_ip_interface      = interfaccia KNX/IP fra il device e il bus
 --   event_agent           = agent del Core che riceve gli eventi KNX e li scrive in Redis
---   redis                 = Redis: conserva l'ultimo valore della luce letto dal Core
+--   redis                 = server Redis/Reverb: conserva l'ultimo valore della luce e lo inoltra
+--                           al pannello aperto (Redis e Reverb sono sullo stesso server, H11)
 --   provisioner           = consegna agli agent le credenziali MQTT
 --   license_manager       = License Manager: conosce lo stato vero delle licenze
 --
 -- Percorsi:
 --   comando: panel -> core -> broker -> device (command_agent) -> knx_ip_interface -> bus KNX -> luce
 --   ritorno: luce -> bus KNX -> knx_ip_interface -> device (knx_listener) -> broker -> event_agent
---            -> redis -> core -> panel
+--            -> redis (server Redis/Reverb); da li' il pannello mostra il valore (H6)
 --
 -- Ingressi ambientali (liberi a ogni passo):
 --   command        = tasto premuto dall'utente nel pannello in questo passo
 --   wall_switch    = qualcuno preme l'interruttore fisico in questo passo
 --   module_command = in questo passo si usa un modulo con licenza
 --   command_lost   = il comando si perde lungo l'andata
+--   event_lost     = il device non manda la conferma (evento KNX) all'EventAgent
 --   license_active = la licenza puo' essere revocata in qualunque momento
 --   lo stato di ogni componente (ok, failed, compromised) e' libero, nei limiti di H2 e H3
 --
@@ -60,12 +60,17 @@
 --   H4  un messaggio attraversa tutto il suo percorso in un solo passo: arriva se in quel
 --       passo tutti i componenti del percorso sono disponibili, altrimenti e' perso
 --       (nessun ritentativo: il Core non ritenta e gli agent usano la sessione pulita)
---   H5  [PROVVISORIA] la perdita senza guasti e' modellata solo all'andata (command_lost),
---       e non all'infinito (JUSTICE); al ritorno un evento si perde solo per un guasto
---       (da togliere quando si modella la perdita al ritorno)
---   H6  il pannello non e' ottimistico (confermato dal tutor): mostra l'ultimo valore
---       arrivato in Redis tramite l'EventAgent; un evento perso non viene recuperato
---       finche' la luce non cambia di nuovo (nessuna rilettura periodica)
+--   H5  la perdita senza guasti e' modellata in entrambe le direzioni: command_lost
+--       all'andata, event_lost al ritorno (il device non manda la conferma all'EventAgent,
+--       che quindi non scrive in Redis e non pubblica su Reverb); nessuna delle due
+--       avviene all'infinito (JUSTICE)
+--   H6  il pannello non e' ottimistico e non segnala le conferme mancanti (confermato dal
+--       tutor): l'icona cambia solo quando arriva la conferma del device; se la conferma
+--       non arriva, l'icona resta com'era, senza errori ne' timeout.
+--       Il pannello e' rappresentato dal valore in Redis: un aggiornamento perso da Reverb
+--       (il caso piu' probabile secondo il tutor) si ripara ricaricando la pagina, quindi
+--       non crea un disallineamento permanente e non e' modellato; per lo stesso motivo
+--       un guasto di Core o pannello rende il valore non visibile, ma non sbagliato
 --   H7  l'interruttore fisico e' collegato al bus KNX: agisce sulla luce anche senza cloud,
 --       e il suo telegramma segue il percorso di ritorno; se nello stesso passo arrivano
 --       un comando e una pressione dell'interruttore, vale il comando
@@ -78,23 +83,18 @@
 --       che ricevono i riavvii serve un intervento sul posto (non modellato)
 --   H10 failed rappresenta il blocco del processo: il riavvio automatico di Linux dopo
 --       un crash non e' modellato separatamente
---   H11 i componenti sono indipendenti: non e' modellato il guasto di una macchina che ne
---       ospita piu' di uno (es. Core e Redis sullo stesso server; da chiarire con il tutor)
+--   H11 i componenti sono indipendenti, con un'eccezione: Redis e Reverb sono sullo stesso
+--       server (confermato dal tutor) e sono rappresentati da un unico componente (redis);
+--       non e' modellato il guasto di una macchina che ospita altri componenti insieme
 --   H12 il comando del modulo con licenza segue lo stesso percorso del comando della luce,
 --       interfaccia KNX/IP compresa; il Core controlla la sua copia locale della licenza,
 --       non il License Manager a ogni comando
 --   H13 la copia locale e' aggiornata da licence:retrieve: con il License Manager ok riporta
 --       lo stato vero (fail-closed), con il License Manager irraggiungibile resta com'e'
 --       (fail-open); la revoca e' definitiva (dissociazione e riassociazione non modellate)
---   H14 lo stato all'avvio e' fissato: tutti i componenti ok, agent in provisioning,
---       luce spenta, utente MQTT assente, licenza attiva (vedi la nota su PP)
+--   H14 all'avvio lo stato dei componenti e' libero (nei limiti di H2); gli agent partono in
+--       provisioning, la luce e' spenta, l'utente MQTT assente e la licenza attiva
 --
--- Limiti noti:
---   device_online descrive la connessione dello StateTelemetryAgent al broker, non quello
---   che vede il pannello (che passa anche da StateAgent, Redis e Core)
---   il percorso di ritorno arriva al pannello tramite Redis e Core (valore all'apertura,
---   funzione F4 di 01_critical_points.smv); l'aggiornamento in tempo reale tramite Reverb
---   (funzione F5) non e' modellato
 --
 -- Le proprieta' sono raggruppate in due parti:
 --   C  = controllo del modello: verifiche di non vacuita' (raggiungibilita') e proprieta'
@@ -121,7 +121,7 @@ VAR
 state : {ok, failed, compromised};
 
 ASSIGN
-init(state) := ok;                          -- all'avvio tutto funziona (H14)
+init(state) := {ok, failed, compromised};   -- all'avvio lo stato e' libero (H14)
 
 next(state) := {ok, failed, compromised};   -- i guasti compaiono e spariscono liberamente
 
@@ -210,7 +210,7 @@ command        : {none, turn_on, turn_off};
 wall_switch    : boolean;   -- qualcuno preme l'interruttore fisico (H7)
 module_command : boolean;   -- in questo passo si usa un modulo con licenza (H12)
 command_lost   : boolean;   -- il comando si perde lungo l'andata anche con tutti i componenti ok (H5)
-event_lost     : boolean;   -- il device non manda la conferma all'EventAgent anche con tutti i componenti ok
+event_lost     : boolean;   -- il device non manda la conferma all'EventAgent anche con tutti i componenti ok (H5)
 
 -- utente MQTT del device (creato dal Provisioner al primo provisioning)
 --   absent  = device registrato nel Core con il suo canale, ma senza credenziali MQTT
@@ -227,7 +227,7 @@ license_cache  : {valid, expired};
 
 -- la luce
 light_actual   : boolean;   -- stato vero della luce nell'impianto
-light_shown    : boolean;   -- stato della luce mostrato nel pannello (ultimo valore arrivato in Redis, H6)
+light_shown    : boolean;   -- stato della luce mostrato nel pannello quando e' disponibile (ultimo valore in Redis, H6)
 
 -- componenti
 panel                 : component;   -- pannello web nel browser
@@ -319,11 +319,11 @@ next(light_actual) :=
 next(light_shown) :=
   case
 
-  -- EVENTO KNX (H6)
-     next(light_actual) != light_actual & event_delivered  : next(light_actual);  -- la luce cambia e l'evento arriva
-                                                                                    -- (se non arriva, l'evento e' perso)
+    -- CONFERMA DEL DEVICE (H6)
+     next(light_actual) != light_actual & event_delivered  : next(light_actual);  -- la luce cambia e la conferma arriva in Redis
+                                                                                    -- (se non arriva, il pannello resta com'era)
 
-  TRUE                                                     : light_shown;         -- il pannello mostra l'ultimo valore ricevuto
+  TRUE                                                     : light_shown;         -- il pannello mostra l'ultimo valore arrivato in Redis
   esac;
 
 next(mqtt_user) :=
@@ -455,7 +455,8 @@ CTLSPEC AG ((license_active & license_manager.state = ok & core.state != failed)
 CTLSPEC AG ((!license_active & license_manager.state = ok & core.state != failed)
             -> AX license_cache = expired)
 
-
+-- [C13] con il broker guasto il primo provisioning non puo' avvenire - safety (atteso vero)
+CTLSPEC AG (broker.state = failed -> !first_provisioning)
 --======= COMANDO =======--
 
 -- [CM1] perdita senza guasti: con il percorso del comando disponibile, la luce si accende
@@ -576,38 +577,39 @@ CTLSPEC AG EF command_path_ok
 
 
 --======= PRIMO PROVISIONING =======--
--- nota (H14): all'avvio tutti i componenti sono ok, quindi l'utente MQTT viene creato
--- sempre al primo passo e mqtt_user = absent vale solo nello stato iniziale. Le proprieta'
--- AG con l'ipotesi mqtt_user = absent sono quindi vere anche perche' l'ipotesi vale in un
--- solo stato (trappola dello stato iniziale, vedi [PP7])
+-- nota (H14): lo stato iniziale dei componenti e' libero, quindi il primo provisioning puo'
+-- essere ritardato da componenti gia' guasti all'avvio
+
 
 -- [PP1] il primo provisioning puo' avvenire - raggiungibilita'
---       (atteso vero: vale gia' nello stato iniziale)
+-- (atteso vero)
 CTLSPEC EF first_provisioning
 
 -- [PP2] l'utente MQTT puo' essere creato - raggiungibilita' (atteso vero)
 CTLSPEC EF mqtt_user = present
 
--- [PP3] con il broker guasto il primo provisioning non puo' avvenire - safety (atteso vero)
-CTLSPEC AG (broker.state = failed -> !first_provisioning)
-
--- [PP4] con il broker guasto l'utente MQTT non puo' essere creato - safety (atteso vero)
+-- [PP3] con il broker guasto l'utente MQTT non puo' essere creato - safety (atteso vero)
 CTLSPEC AG ((mqtt_user = absent & broker.state = failed) -> AX mqtt_user = absent)
 
--- [PP5] con il broker guasto e senza utente MQTT, al passo dopo il CommandAgent resta
+-- [PP4] con il broker guasto e senza utente MQTT, al passo dopo il CommandAgent resta
 --       in provisioning - safety (atteso vero)
 CTLSPEC AG ((mqtt_user = absent & broker.state = failed
              & command_agent.phase = provisioning) -> AX command_agent.phase = provisioning)
 
--- [PP6] senza utente MQTT non e' possibile accendere la luce - safety
+-- [PP5] senza utente MQTT non e' possibile accendere la luce - safety
 --       (atteso vero: per essere pronto l'agent deve aver superato il provisioning)
 CTLSPEC AG (mqtt_user = absent -> !command_path_ok)
 
--- [PP7] prima o poi l'utente viene creato - liveness
---       (atteso vero, ma solo per la trappola dello stato iniziale: l'utente viene creato
---        gia' al primo passo; con lo stato iniziale libero (var_init.smv) diventa falsa)
+-- [PP6] prima o poi l'utente viene creato - liveness
+--       (atteso falso: Core, broker e Provisioner possono guastarsi a turno senza mai essere
+--        disponibili insieme; con la stabilita' vedi [PP7])
 CTLSPEC AG (mqtt_user = absent -> AF mqtt_user = present)
 
+-- [PP7] primo provisioning con stabilita': se prima o poi Provisioner, Core, broker e device
+--       smettono di guastarsi, l'utente MQTT viene creato - liveness con fairness debole
+--       (atteso vero; con i componenti che si guastano a turno vedi [PP6])
+LTLSPEC (F G provisioner.state = ok & F G core.state = ok & F G broker.state = ok
+       & F G device.state = ok) -> F mqtt_user = present
 
 --======= STATO ONLINE =======--
 
